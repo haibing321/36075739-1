@@ -284,9 +284,14 @@
             }
 
             // ========== 分组统计：按专业 / 单位 ==========
-            // 单位维度取「~」前第一段（如「兰州电务段~河口南信号车间~车间管理人员」→「兰州电务段」）
+            // 单位维度取一级单位（如「兰州电务段~河口南信号车间~车间管理人员」→「兰州电务段」）
+            //   统一走 issueSplitOrg：逗号分隔的行也能正确取到段名，不再把整串当成一个单位。
             function issueUnitFirstSegment(unit) {
                 if (!unit) return '';
+                try {
+                    var p = issueSplitOrg(unit);
+                    if (p && p.u) return p.u;
+                } catch (e) { /* 解析失败时回落到字符串截取 */ }
                 return String(unit).split('~')[0].trim();
             }
             function issueComputeBreakdown(dim) {
@@ -333,6 +338,466 @@
                 }, 40);
             };
 
+            // ════════════════════════════════════════════════════════════════════════
+            // 【2026-12-01 新增】各单位覆盖情况统计（科室 / 车间 / 班组）
+            //   口径（按需求）：
+            //     · 统计周期 = 自然年：1 月 1 日 ~ 12 月 31 日（每年 1 月做上一年度统计）；
+            //     · 应覆盖清单（分母）= **上一年度**台账里出现过的机构路径 —— 名称以上一年为依据，
+            //       避免当年新设 / 撤并 / 更名把口径搅乱；
+            //     · 已覆盖（分子）= 所选年度里真实产生过检查记录的机构；
+            //     · 层级从 unit 字段解析：`单位~科室/车间~班组`（兼容 ～ > ＞ / 等分隔符）。
+            //   为什么用"上一年台账"当基线：库里 unit 是自由文本，没有独立的组织架构表；
+            //     上一年出现过的路径就是当时有效的组织名称，正好满足"以上一年为依据"。
+            //   若上一年完全没有数据（首次使用），退化为"以本年为基线"并在界面明确标注。
+            // ════════════════════════════════════════════════════════════════════════
+            var _covState = { unit: '', year: 0 };
+            // 【2026-12-01 真数据修正】机构名解析：真实台账里 unit 很少写成 `单位~车间~班组`，
+            //   大量是**逗号分隔、层级顺序不固定**（甚至末尾多一个中文逗号），例如：
+            //     `大武口线路车间,大武口道岔维修工区`
+            //     `大武口线路车间,大武口检查监控工区,大武口道岔维修工区`
+            //     `大武口线路维修二工区,大武口线路车间，`   ← 工区在前、车间在后
+            //   所以不能再"按位置取第 2/3 段"（会整串当成单位名 ⇒ 覆盖表里全是 0 条 ❌）。
+            //   改为**按名称识别层级**：
+            //     含「段/公司/处/局」→ 单位；含「车间」→ 车间；含「科/中心/室/部」→ 科室；
+            //     含「工区/班组/组/队/所/班/站」→ 班组；其余按出现顺序兜底（先补车间，再进班组）。
+            //   一行可能涉及多个班组（如"检查监控工区 + 道岔维修工区"），全部计入覆盖。
+            var DS_ORG_SEP = /[~～>＞\/\\,，;；、|｜+＋]+/;
+            var DS_PATH_SEP = /[~～>＞]+/;                    // 层级路径分隔：`单位~车间~班组`
+            var DS_LIST_SEP = /[\/\\,，;；、|｜+＋]+/;         // 同级并列分隔：`工区A,工区B`
+            // 人员/职务不是机构：真实台账里常见「车间管理人员」「工长」「安全员」混在同一串里，
+            //   若当成班组会凭空多出分母（覆盖率被人为拉低），这里统一跳过。
+            function issueIsPersonToken(s) {
+                return /(管理|干部|人员|职工|负责人|主任|书记|段长|科长|工长|班长|安全员|技术员)$/.test(String(s || ''));
+            }
+            // 一级单位命名特征，分两档：
+            //   强特征（段/公司/处/局）几乎不可能是科室；
+            //   弱特征（中心/车站/所/部）也常是独立单位 —— 兰州物流中心、银川车站、
+            //   工程管理所、调度所、疾病预防控制所、银川/兰州工程建设指挥部（以「部」结尾），
+            //   不能因为它们以「中心/所/部」结尾就贬成科室或班组。
+            var DS_UNIT_STRONG = /(段|公司|处|局)$/;
+            var DS_UNIT_WEAK = /(中心|车站|所|部)$/;
+            function issueIsUnitOrg(s) {
+                if (!s) return false;
+                return DS_UNIT_STRONG.test(s) || DS_UNIT_WEAK.test(s);
+            }
+            // 像不像"二级及更细"的机构（车间 / 科室 / 班组）—— 用来识别"这行漏写了单位层级"
+            function issueIsSubOrg(s) {
+                if (!s) return false;
+                if (issueIsUnitOrg(s)) return false;   // 先按单位特征认领（兰州物流中心 = 单位）
+                if (/车间/.test(s)) return true;
+                return /(工区|班组|组|队|所|班|科|室|部)$/.test(s);
+            }
+            // 像不像"三级（最细）"机构 —— 车站是中间层，不算班组；
+            //   「所/部/中心」多为独立单位（调度所、工程建设指挥部），也不能当班组。
+            function issueIsTeamOrg(s) {
+                if (!s) return false;
+                if (/车间/.test(s) || /车站/.test(s)) return false;
+                if (DS_UNIT_STRONG.test(s) || DS_UNIT_WEAK.test(s)) return false;
+                return /(工区|班组|组|队|所|班)$/.test(s);
+            }
+            // 把一条解析结果整理成"完整路径"数组，便于外部按路径消费
+            function issueBuildOrgPaths(unit, dept, teams) {
+                var mk = function (t) {
+                    return { u: unit, d: dept, t: t, path: [unit, dept, t].filter(Boolean).join('~') };
+                };
+                if (!teams || !teams.length) return [mk('')];
+                return teams.map(mk);
+            }
+            // 【2026-12-01 三级补全】台账里大量机构只写到科室/车间（如 `天水车站~技术信息设备科`），
+            //   三级留空会让这个机构在"班组覆盖"口径里永远不出现 ⇒ 漏统计。
+            //   规则：有二级、缺三级时，用二级名补成第三级 ——
+            //     `天水车站~技术信息设备科` ⇒ `天水车站~技术信息设备科~技术信息设备科`
+            //   补全后每条记录的机构都是三级，车间/科室层面的检查也能落到班组口径里统计。
+            function issueFillThirdLevel(dept, teams) {
+                if ((!teams || !teams.length) && dept) return [dept];
+                return teams || [];
+            }
+            // 【2026-12-01 班组名归一】电务段台账里同一个工区存在两种写法：
+            //   「银川检修二工区」与「银川信号二工区」只差「检修/信号」二字，实际是同一工区。
+            //   不归一的话，同一个班组会被当成两个 ⇒ 班组分母虚增、覆盖率被人为拉低。
+            //   规则：电务段语境（单位含「电务」或二级含「信号」）下，把**工区名**里的「检修」统一改成「信号」。
+            //   只动「…工区」，不动「检修车间」这类二级机构名，避免误伤。
+            function issueNormalizeTeamName(unit, dept, team) {
+                var t = String(team || '');
+                if (!t || !/工区/.test(t)) return t;
+                var signalCtx = /电务/.test(unit || '') || /信号/.test(unit || '') || /信号/.test(dept || '');
+                if (!signalCtx) return t;
+                return t.replace(/检修/g, '信号');
+            }
+            // 统一收尾：补全三级 + 班组名归一 + 去重 + 生成完整路径（两条解析分支共用，保证口径一致）
+            function issueMakeOrgResult(unit, dept, teams, raw) {
+                var t = issueFillThirdLevel(dept, teams), norm = [];
+                t.forEach(function (x) {
+                    var n = issueNormalizeTeamName(unit, dept, x);
+                    // 归一后可能重名（`检修二工区,信号二工区` 是同一个工区），这里去重
+                    if (n && norm.indexOf(n) < 0) norm.push(n);
+                });
+                return { u: unit, d: dept, teams: norm, paths: issueBuildOrgPaths(unit, dept, norm), raw: raw };
+            }
+            // 【2026-12-01 路径解析】按 `~` 分层：**位置即层级**
+            //   第 1 层 = 一级单位（段 / 公司 / 处 / 局 / 车站…）
+            //   第 2 层 = 二级单位（车间 / 科室 / 车站）
+            //   第 3 层及以后 = 三级单位（工区 / 班组）
+            //   第 3 层里若用逗号并列了多个班组 ⇒ **展开成多条完整路径（前缀继承）**：
+            //     `定西工务段~洛门线路车间~洛门钢轨修理工区,武山维修工区`
+            //   ⇒ `定西工务段~洛门线路车间~洛门钢轨修理工区`
+            //     `定西工务段~洛门线路车间~武山维修工区`
+            //   例：`银川车站~中卫南车站~中卫南站日勤班组`
+            //   ⇒ 单位=银川车站、二级=中卫南车站、班组=中卫南站日勤班组（「车站」结尾不会被误判成班组）
+            function issueSplitOrgByPath(raw) {
+                var levels = raw.split(DS_PATH_SEP).map(function (s) { return s.trim(); }).filter(Boolean);
+                if (levels.length < 2) return null;
+                var lv = levels.map(function (t) {
+                    return t.split(DS_LIST_SEP).map(function (s) { return s.trim(); })
+                        .filter(Boolean).filter(function (s) { return !issueIsPersonToken(s); });
+                }).filter(function (g) { return g.length; });
+                if (lv.length < 2) return null;
+                var unit = '', dept = '', i = 1;
+                // 第 1 层若像车间/班组 ⇒ 这行漏写了单位层级，整段前移一位（单位后面用映射补全）
+                if (issueIsSubOrg(lv[0][0])) dept = lv[0][0];
+                else unit = lv[0][0];
+                // 第 2 层若明显是班组（如 `某段~某工区`）⇒ 没有二级，直接并入三级
+                if (lv[1] && !dept && !issueIsTeamOrg(lv[1][0])) { dept = lv[1][0]; i = 2; }
+                var teams = [];
+                for (var k = i; k < lv.length; k++) {
+                    lv[k].forEach(function (t) { if (teams.indexOf(t) < 0) teams.push(t); });
+                }
+                // 兜底修正：`~` 场景下三级里混进车间名（层级写反）时把车间提回二级，避免班组分母虚增
+                for (var m = 0; m < teams.length; m++) {
+                    if (/车间/.test(teams[m]) && !/车间/.test(dept)) {
+                        if (dept) teams.push(dept);
+                        dept = teams[m];
+                        teams.splice(m, 1);
+                        break;
+                    }
+                }
+                return issueMakeOrgResult(unit, dept, teams, raw);
+            }
+            // 统一入口：含 `~` 的按位置分层（三级并列会展开成多条路径）；
+            //   否则按名称识别层级（逗号分隔、层级乱序的真实台账写法）。
+            function issueSplitOrg(rawUnit) {
+                var raw = String(rawUnit || '').replace(/\s+/g, ' ').trim();
+                if (!raw) return null;
+                var byPath = issueSplitOrgByPath(raw);
+                if (byPath) return byPath;
+                var segs = raw.split(DS_ORG_SEP).map(function (s) { return s.trim(); }).filter(Boolean);
+                if (!segs.length) return null;
+                var seen = {}, uniq = [];
+                segs.forEach(function (s) { if (!seen[s]) { seen[s] = 1; uniq.push(s); } });
+                // 单位识别：先认强特征（段/公司/处/局），没有再认弱特征（中心/车站），
+                //   否则「兰州物流中心」会被当成科室，整串机构全挂到「（未标注单位）」下。
+                var unit = '';
+                uniq.forEach(function (s) {
+                    if (unit || issueIsPersonToken(s)) return;
+                    if (DS_UNIT_STRONG.test(s)) unit = s;
+                });
+                if (!unit) {
+                    uniq.forEach(function (s) {
+                        if (unit || issueIsPersonToken(s) || /车间/.test(s)) return;
+                        if (DS_UNIT_WEAK.test(s)) unit = s;
+                    });
+                }
+                var dept = '', teams = [];
+                uniq.forEach(function (s) {
+                    if (s === unit || issueIsPersonToken(s)) return;
+                    if (!dept && /车间/.test(s)) { dept = s; return; }
+                    if (!dept && /(科|中心|室|部)$/.test(s)) { dept = s; return; }
+                    if (/(工区|班组|组|队|所|班|站)$/.test(s)) { teams.push(s); return; }
+                    if (!dept) dept = s; else teams.push(s);
+                });
+                return issueMakeOrgResult(unit, dept, teams, raw);
+            }
+            // 「车间/科室 → 段」映射：用于补全只写了车间、没写单位名的行，
+            //   避免同一个车间在不同行里被拆成"(未标注单位)"和真实段名两个单位。
+            function issueBuildDept2Unit() {
+                var m = {};
+                dataCache.forEach(function (d) {
+                    var p = issueSplitOrg(d.unit);
+                    if (p && p.u && p.d && !m[p.d]) m[p.d] = p.u;
+                });
+                return m;
+            }
+            // 二级机构归类：名称里带「车间」的算车间，带「科」或「中心/室/部」的算科室；
+            //   两端都没有（如"运用"）按车间算 —— 铁路站段里这类称呼多为车间序列。
+            function issueDeptKind(name) {
+                if (!name) return '';
+                if (/车间/.test(name)) return '车间';
+                if (/科/.test(name)) return '科室';
+                if (/(中心|室|部)$/.test(name)) return '科室';
+                return '车间';
+            }
+            function issueRowYear(d) {
+                var m = String((d && d.datetime) || '').match(/(\d{4})/);
+                return m ? parseInt(m[1], 10) : 0;
+            }
+            // 建模型：一次遍历上一年（建骨架）+ 一次遍历所选年（累计实检）
+            function issueCoverageModel(year, unitFilter) {
+                var baseYear = year - 1, units = {}, baseHit = 0, rows = 0;
+                // 先学「车间 → 段」映射，补全只写了车间的行（否则同一车间会分裂成两个单位）
+                var dept2unit = issueBuildDept2Unit();
+                var resolveUnit = function (p) { return p.u || dept2unit[p.d] || '（未标注单位）'; };
+                dataCache.forEach(function (d) {
+                    if (issueRowYear(d) !== baseYear) return;
+                    var p = issueSplitOrg(d.unit);
+                    if (!p) return;
+                    p.u = resolveUnit(p);
+                    if (unitFilter && p.u !== unitFilter) return;
+                    baseHit++;
+                    var U = units[p.u] || (units[p.u] = { name: p.u, depts: {}, base: true });
+                    var dn = p.d || '（未细分科室/车间）';
+                    var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: p.d ? issueDeptKind(p.d) : '', teams: {}, count: 0, base: true });
+                    p.teams.forEach(function (tn) {
+                        D.teams[tn] = D.teams[tn] || { name: tn, count: 0, base: true };
+                    });
+                });
+                dataCache.forEach(function (d) {
+                    if (issueRowYear(d) !== year) return;
+                    var p = issueSplitOrg(d.unit);
+                    if (!p) return;
+                    p.u = resolveUnit(p);
+                    if (unitFilter && p.u !== unitFilter) return;
+                    rows++;
+                    var U = units[p.u] || (units[p.u] = { name: p.u, depts: {} });
+                    var dn = p.d || '（未细分科室/车间）';
+                    var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: p.d ? issueDeptKind(p.d) : '', teams: {}, count: 0 });
+                    // 一条记录只给科室/车间 +1 次；班组则**逐个 +1**（一行写了两个工区 = 覆盖了两个班组）
+                    D.count++;
+                    U.count = (U.count || 0) + 1;
+                    var dt = String(d.datetime || '');
+                    if (!D.last || dt > D.last) D.last = dt;
+                    if (!U.last || dt > U.last) U.last = dt;
+                    p.teams.forEach(function (tn) {
+                        var T = D.teams[tn] || (D.teams[tn] = { name: tn, count: 0 });
+                        T.count++;
+                        if (!T.last || dt > T.last) T.last = dt;
+                    });
+                });
+                // 上一年完全没有数据（首次使用）⇒ 退化为"以本年为基线"，否则分母为 0 会算成 0%
+                //   界面会明确提示这一降级，不会让人误以为覆盖率真的归零。
+                if (baseHit === 0) {
+                    Object.keys(units).forEach(function (un) {
+                        var U = units[un]; U.base = true;
+                        Object.keys(U.depts).forEach(function (dn) {
+                            var D = U.depts[dn]; D.base = true;
+                            Object.keys(D.teams).forEach(function (tn) { D.teams[tn].base = true; });
+                        });
+                    });
+                }
+                // 汇总（覆盖 = 当年实检条数 > 0；分母只算上一年出现过的机构）
+                var tot = { expectUnits: 0, coveredUnits: 0, expectDepts: 0, coveredDepts: 0, expectTeams: 0, coveredTeams: 0, rows: rows };
+                var list = [];
+                Object.keys(units).forEach(function (un) {
+                    var U = units[un], depts = [];
+                    var dExp = 0, dCov = 0, tExp = 0, tCov = 0;
+                    Object.keys(U.depts).forEach(function (dn) {
+                        var D = U.depts[dn], teams = [];
+                        var tE = 0, tC = 0;
+                        Object.keys(D.teams).forEach(function (tn) {
+                            var T = D.teams[tn];
+                            // 分母只算上一年出现过的班组；本年度新设的班组照常列出（标"新增"），不参与覆盖率计算
+                            if (T.base) { tE++; if (T.count > 0) { tC++; tCov++; } }
+                            teams.push({ name: tn, count: T.count, last: T.last || '', isNew: !T.base });
+                        });
+                        teams.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
+                        if (D.base) { dExp++; if (D.count > 0) dCov++; }
+                        depts.push({ name: D.name, kind: D.kind, count: D.count || 0, last: D.last || '', teams: teams, teamExp: tE, teamCov: tC, isNew: !D.base });
+                        tExp += tE;
+                    });
+                    depts.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
+                    if (U.base) { tot.expectUnits++; if ((U.count || 0) > 0) tot.coveredUnits++; }
+                    tot.expectDepts += dExp; tot.coveredDepts += dCov;
+                    tot.expectTeams += tExp; tot.coveredTeams += tCov;
+                    list.push({ name: U.name, count: U.count || 0, last: U.last || '', depts: depts, deptExp: dExp, deptCov: dCov, teamExp: tExp, teamCov: tCov });
+                });
+                list.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
+                return { year: year, baseYear: baseYear, baseHit: baseHit, baselineFallback: baseHit === 0, totals: tot, units: list };
+            }
+            function issueCovPct(a, b) { return b > 0 ? Math.round(a / b * 100) : 0; }
+            function issueCovBar(label, cov, exp, color) {
+                var p = issueCovPct(cov, exp);
+                return '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;">'
+                    + '<div style="font-size:0.73rem;color:' + color + ';font-weight:600;margin-bottom:6px">' + label + '</div>'
+                    + '<div style="font-size:1.5rem;font-weight:700;color:' + color + '">' + p + '<span style="font-size:0.85rem;font-weight:600">%</span></div>'
+                    + '<div style="font-size:0.7rem;color:#64748b;margin-top:4px">' + cov + ' / ' + exp + ' 个</div>'
+                    + '<div style="background:#f1f5f9;border-radius:6px;height:6px;margin-top:8px;overflow:hidden"><div class="stats-bar-fill" data-w="' + p + '%" style="width:' + p + '%;height:100%;background:' + color + ';border-radius:6px"></div></div>'
+                    + '</div>';
+            }
+            window.issueCoverageSet = function (k, v) {
+                if (k === 'unit') _covState.unit = v || '';
+                else if (k === 'year') _covState.year = parseInt(v, 10) || 0;
+                if (window.issueRenderCoverage) window.issueRenderCoverage();
+            };
+            // 【2026-12-01 新增】覆盖情况一键导出（xlsx）
+            //   按**一级单位**分块：每块先列该单位下的科室/车间与班组明细，再补一行小计；
+            //   导出范围跟随当前的「单位 / 年度」筛选，导出的就是屏幕上看到的那份口径。
+            window.issueExportCoverage = async function () {
+                var year = _covState.year;
+                if (!year) { alert('请先打开「🏢 覆盖情况」再导出'); return; }
+                if (!(await window.requireLib(LIB_XLSX_ISSUE, { feature: '覆盖情况导出' }))) return;
+                if (typeof XLSX === 'undefined') { alert('XLSX 库未加载，请检查网络连接后重试'); return; }
+                var m = issueCoverageModel(year, _covState.unit);
+                if (!m.units.length) { alert('该年度暂无可导出的覆盖数据'); return; }
+                var T = m.totals, scope = _covState.unit || '全部单位';
+                var pct = issueCovPct;
+                var aoa = [];
+                aoa.push(['覆盖情况统计（按一级单位）']);
+                aoa.push(['统计年度', year + ' 年度', '应覆盖清单基准', m.baseYear + ' 年度', '单位范围', scope]);
+                aoa.push(['单位覆盖', T.coveredUnits + ' / ' + T.expectUnits + ' 个', pct(T.coveredUnits, T.expectUnits) + '%']);
+                aoa.push(['科室 / 车间覆盖', T.coveredDepts + ' / ' + T.expectDepts + ' 个', pct(T.coveredDepts, T.expectDepts) + '%']);
+                aoa.push(['班组覆盖', T.coveredTeams + ' / ' + T.expectTeams + ' 个', pct(T.coveredTeams, T.expectTeams) + '%']);
+                aoa.push(['本年度检查记录', T.rows + ' 条']);
+                if (m.baselineFallback) aoa.push(['提示', m.baseYear + ' 年无台账记录，本次以 ' + year + ' 年自身出现过的机构为应覆盖清单']);
+                aoa.push([]);
+                aoa.push(['一级单位', '科室 / 车间', '班组', '检查条数', '最近检查', '覆盖状态']);
+                m.units.forEach(function (U) {
+                    U.depts.forEach(function (D) {
+                        var dn = D.name + (D.kind ? '（' + D.kind + '）' : '');
+                        if (!D.teams.length) {
+                            aoa.push([U.name, dn, '（未细分班组）', D.count || 0, String(D.last || '').slice(0, 16), (D.count > 0 ? '已覆盖' : '未覆盖') + (D.isNew ? '（新增）' : '')]);
+                            return;
+                        }
+                        D.teams.forEach(function (Tm) {
+                            aoa.push([U.name, dn, Tm.name + (Tm.isNew ? '（新增）' : ''), Tm.count || 0, String(Tm.last || '').slice(0, 16), Tm.count > 0 ? '已覆盖' : '未覆盖']);
+                        });
+                    });
+                    // 每个一级单位一行小计，方便在 Excel 里直接看该单位的三级覆盖率
+                    aoa.push([U.name, '— 小计 —', '科室/车间 ' + U.deptCov + '/' + U.deptExp + ' · 班组 ' + U.teamCov + '/' + U.teamExp, U.count || 0, String(U.last || '').slice(0, 16), U.count > 0 ? '已覆盖' : '未覆盖']);
+                });
+                aoa.push([]);
+                aoa.push(['口径：覆盖 = 该机构在本年度至少有 1 条检查记录；分母为该机构在 ' + m.baseYear + ' 年台账中出现过。']);
+                aoa.push(['一条记录同时检查多个班组时，该记录分别计入各自班组各 1 条；单位「检查条数」按记录去重计数。']);
+                var ws = XLSX.utils.aoa_to_sheet(aoa);
+                ws['!cols'] = [{ wch: 20 }, { wch: 26 }, { wch: 28 }, { wch: 10 }, { wch: 18 }, { wch: 14 }];
+                var wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, ws, '覆盖情况');
+                var out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+                var blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                var safeScope = String(scope).replace(/[\\/:*?"<>|]/g, '_');
+                var stamp = (typeof window.localDateStr === 'function') ? window.localDateStr() : '';
+                window.downloadBlob(blob, '覆盖情况_' + year + '年度_' + safeScope + (stamp ? '_' + stamp : '') + '.xlsx');
+            };
+            window.issueRenderCoverage = function () {
+                var container = document.getElementById('issue-breakdownContent');
+                if (!container) return;
+                issueSetActiveDimBtn('coverage');
+
+                var cy = new Date().getFullYear();
+                // 每年 1 月做的是**上一年度**统计；其它月份默认看本年。
+                // 但本年可能还没数据（如 12 月看还没导入的年度）⇒ 自动退到"最近一个有数据的年度"，
+                // 否则一进来就是 0/0 的空表，用户会以为统计坏了。
+                var _covYearCount = {};
+                dataCache.forEach(function (d) { var y = issueRowYear(d); if (y) _covYearCount[y] = (_covYearCount[y] || 0) + 1; });
+                var yrs = {}; yrs[cy] = 1; yrs[cy - 1] = 1;
+                Object.keys(_covYearCount).forEach(function (y) { yrs[y] = 1; });
+                var yearList = Object.keys(yrs).map(Number).sort(function (a, b) { return b - a; });
+                if (!_covState.year || yearList.indexOf(_covState.year) < 0) {
+                    var prefer = (new Date().getMonth() === 0) ? cy - 1 : cy;
+                    if (!_covYearCount[prefer]) {
+                        var cand = Object.keys(_covYearCount).map(Number).filter(function (y) { return y <= cy; }).sort(function (a, b) { return b - a; });
+                        if (cand.length) prefer = cand[0];
+                    }
+                    _covState.year = (yearList.indexOf(prefer) >= 0) ? prefer : yearList[0];
+                }
+                var year = _covState.year, baseYear = year - 1;
+
+                var unitSet = {}, _d2uRender = issueBuildDept2Unit();
+                dataCache.forEach(function (d) {
+                    var y = issueRowYear(d);
+                    if (y !== year && y !== baseYear) return;
+                    var p = issueSplitOrg(d.unit);
+                    if (p) unitSet[p.u || _d2uRender[p.d] || '（未标注单位）'] = 1;
+                });
+                var unitList = Object.keys(unitSet).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+                if (_covState.unit && unitList.indexOf(_covState.unit) < 0) _covState.unit = '';
+
+                var m = issueCoverageModel(year, _covState.unit);
+                var T = m.totals;
+
+                var html = '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;">';
+                // 筛选
+                html += '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
+                    + '<span style="font-weight:700;font-size:0.85rem;color:#1e293b">🏢 各单位覆盖情况</span>'
+                    + '<select onchange="issueCoverageSet(\'unit\',this.value)" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem;color:#334155">'
+                    + '<option value="">全部单位</option>'
+                    + unitList.map(function (u) { return '<option value="' + escapeHtml(u) + '"' + (u === _covState.unit ? ' selected' : '') + '>' + escapeHtml(u) + '</option>'; }).join('')
+                    + '</select>'
+                    + '<select onchange="issueCoverageSet(\'year\',this.value)" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem;color:#334155">'
+                    + yearList.map(function (y) { return '<option value="' + y + '"' + (y === year ? ' selected' : '') + '>' + y + ' 年度</option>'; }).join('')
+                    + '</select>'
+                    // 一键导出：按当前筛选的年度 / 单位范围，逐一级单位导出覆盖率与明细
+                    + '<button onclick="issueExportCoverage()" title="按一级单位导出当前年度覆盖情况" style="padding:4px 10px;border:1px solid #2563eb;background:#eff6ff;color:#2563eb;border-radius:8px;font-size:0.76rem;font-weight:600;cursor:pointer">⬇ 一键导出</button>'
+                    + '<span style="font-size:0.72rem;color:#64748b">统计周期 ' + year + '-01-01 ~ ' + year + '-12-31；机构名称以 ' + baseYear + ' 年台账为依据</span>'
+                    + '</div>';
+                if (m.baselineFallback) {
+                    html += '<div style="font-size:0.74rem;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;margin-bottom:10px">'
+                        + '⚠️ ' + baseYear + ' 年没有台账记录，本次暂时以 ' + year + ' 年自身出现过的机构作为应覆盖清单；'
+                        + '补齐上一年数据后口径会自动恢复为"以上一年为依据"。</div>';
+                }
+                if (!T.expectDepts && !T.expectUnits) {
+                    html += '<div style="padding:24px;color:#94a3b8;text-align:center">该年度（含上一年）暂无可统计的检查记录</div></div>';
+                    container.innerHTML = html;
+                    return;
+                }
+                // 指标卡
+                html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:12px">';
+                html += issueCovBar('科室/车间覆盖', T.coveredDepts, T.expectDepts, '#2563eb');
+                html += issueCovBar('班组覆盖', T.coveredTeams, T.expectTeams, '#059669');
+                html += issueCovBar('单位覆盖', T.coveredUnits, T.expectUnits, '#7c3aed');
+                html += '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;">'
+                    + '<div style="font-size:0.73rem;color:#d97706;font-weight:600;margin-bottom:6px">本年度检查记录</div>'
+                    + '<div style="font-size:1.5rem;font-weight:700;color:#d97706">' + T.rows + '<span style="font-size:0.85rem;font-weight:600"> 条</span></div>'
+                    + '<div style="font-size:0.7rem;color:#64748b;margin-top:4px">未覆盖单元 ' + Math.max(0, (T.expectDepts - T.coveredDepts)) + ' 个 / 班组 ' + Math.max(0, (T.expectTeams - T.coveredTeams)) + ' 个</div>'
+                    + '</div>';
+                html += '</div>';
+                // 明细
+                html += '<div style="overflow:auto;max-height:520px;border:1px solid #e2e8f0;border-radius:10px">'
+                    + '<table style="width:100%;border-collapse:collapse;font-size:0.76rem;min-width:560px">'
+                    + '<thead><tr style="background:#f8fafc;position:sticky;top:0;z-index:1">'
+                    + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">单位</th>'
+                    + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">科室 / 车间</th>'
+                    + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0">班组</th>'
+                    + '<th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">检查条数</th>'
+                    + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">最近检查</th>'
+                    + '<th style="text-align:center;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">覆盖</th>'
+                    + '</tr></thead><tbody>';
+                var _newTag = '<span style="font-size:0.62rem;color:#7c3aed;background:#f5f3ff;border:1px solid #ddd6fe;border-radius:999px;padding:0 5px;margin-left:4px">新增</span>';
+                m.units.forEach(function (U) {
+                    var uCov = U.count > 0;
+                    var uTag = '<span style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:0.68rem;background:' + (uCov ? '#ecfdf5' : '#fef2f2') + ';color:' + (uCov ? '#059669' : '#dc2626') + '">' + (uCov ? '已覆盖' : '未覆盖') + '</span>';
+                    html += '<tr style="background:#f8fafc"><td style="padding:8px;font-weight:700;color:#1e293b;border-bottom:1px solid #e2e8f0">' + escapeHtml(U.name) + '</td>'
+                        + '<td colspan="5" style="padding:8px;color:#64748b;border-bottom:1px solid #e2e8f0">科室/车间 ' + U.deptCov + '/' + U.deptExp + '，班组 ' + U.teamCov + '/' + U.teamExp + '，共 ' + U.count + ' 条 ' + uTag + '</td></tr>';
+                    U.depts.forEach(function (D) {
+                        if (!D.teams.length) {
+                            html += '<tr><td style="padding:6px 8px;border-bottom:1px solid #f1f5f9"></td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155">' + escapeHtml(D.name) + (D.kind ? '<span style="font-size:0.66rem;color:#94a3b8"> · ' + D.kind + '</span>' : '') + (D.isNew ? _newTag : '') + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#cbd5e1">—</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right;color:' + (D.count ? '#0f172a' : '#dc2626') + '">' + D.count + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#64748b">' + escapeHtml(String(D.last || '').slice(0, 16)) + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:center">' + (D.count > 0 ? '✅' : '❌') + '</td></tr>';
+                            return;
+                        }
+                        D.teams.forEach(function (Tm, i) {
+                            var cov = Tm.count > 0;
+                            html += '<tr>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9"></td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155">' + (i === 0 ? escapeHtml(D.name) + (D.kind ? '<span style="font-size:0.66rem;color:#94a3b8"> · ' + D.kind + '</span>' : '') + (D.isNew ? _newTag : '') : '') + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155">' + escapeHtml(Tm.name) + (Tm.isNew ? _newTag : '') + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right;color:' + (cov ? '#0f172a' : '#dc2626') + '">' + Tm.count + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#64748b">' + escapeHtml(String(Tm.last || '').slice(0, 16)) + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:center">' + (cov ? '✅' : '❌') + '</td>'
+                                + '</tr>';
+                        });
+                    });
+                });
+                html += '</tbody></table></div>';
+                html += '<div style="font-size:0.7rem;color:#94a3b8;margin-top:8px">口径：覆盖 = 该单元在本年度有至少 1 条检查记录；分母为 ' + baseYear + ' 年台账出现过的机构。'
+                    + '一条记录同时检查多个班组时（如「洛门钢轨修理工区,武山维修工区」），该记录会**分别计入各自班组**，各记 1 条；'
+                    + '车间 / 单位的「共 N 条」按记录去重计数，不随并列班组数翻倍。'
+                    + '二级机构按名称归类（含"车间"→车间，含"科"或"中心/室/部"→科室），仅影响归类展示，不影响覆盖计算。</div>';
+                html += '</div>';
+                container.innerHTML = html;
+            };
+
             window.issueShowStats = function() {
                 var panel = document.getElementById('issue-statsPanel');
                 var content = document.getElementById('issue-statsContent');
@@ -368,6 +833,9 @@
                 html += '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center;"><span style="font-weight:700;font-size:0.85rem;color:#1e293b;margin-right:4px;">📈 分组统计：</span>'
                       + '<button class="issue-dim-btn" data-dim="trade" onclick="issueRenderBreakdown(\'trade\')" style="background:var(--primary);border:1px solid var(--primary);color:#fff;border-radius:8px;padding:6px 14px;font-size:0.8rem;cursor:pointer;">按专业</button>'
                       + '<button class="issue-dim-btn" data-dim="unit" onclick="issueRenderBreakdown(\'unit\')" style="background:#f8fafc;border:1px solid #e2e8f0;color:#475569;border-radius:8px;padding:6px 14px;font-size:0.8rem;cursor:pointer;">按单位（一级）</button>'
+                      // 【2026-12-01】各单位覆盖情况：按自然年统计科室 / 车间 / 班组的检查覆盖面，
+                      //   分母取上一年度台账里的机构名称（每年 1 月做上一年度统计）。
+                      + '<button class="issue-dim-btn" data-dim="coverage" onclick="issueRenderCoverage()" style="background:#f8fafc;border:1px solid #e2e8f0;color:#475569;border-radius:8px;padding:6px 14px;font-size:0.8rem;cursor:pointer;">🏢 覆盖情况</button>'
                       + '</div>';
                 html += '<div id="issue-breakdownContent"></div>';
                 html += '</div>';
@@ -1238,6 +1706,8 @@
             if (!window.IssueModule) {
                 window.IssueModule = {
                     getData: function() { return (typeof window.getIssueData === 'function') ? window.getIssueData() : []; },
+                    // 机构路径解析：`单位~车间~班组`（三级并列会展开成多条路径）+ 逗号乱序写法
+                    parseOrg: function(unit) { return issueSplitOrg(unit); },
                     search: function(kw) {
                         kw = String(kw || '').trim().toLowerCase();
                         var all = (typeof window.getIssueData === 'function') ? window.getIssueData() : [];

@@ -420,9 +420,6 @@
                 var head = norm[0];
                 return { u: head.u, d: head.d, teams: head.teams, groups: norm, paths: paths, raw: raw };
             }
-            function issueMakeOrgResult(unit, dept, teams, raw) {
-                return issueMakeOrgGroups([{ u: unit, d: dept, teams: teams }], raw);
-            }
             // 【2026-12-02 统一规则】按 `~` 分层解析，**位置即层级，全单位通用、不看后缀**：
             //   第 1 段 = 一级单位；第 2 段 = 二级单位（科室 / 车间 / 车队 / 车站…）；
             //   第 3 段及以后 = 班组。
@@ -450,11 +447,26 @@
                 var deptIdx = /车间/.test(lv[0][0]) ? 0 : 1;
                 var unit = deptIdx === 1 ? lv[0][0] : '';
                 var dept = lv[deptIdx] ? lv[deptIdx][0] : '';
-                var teams = [];
+                // 【2026-12-02】三级里出现「…车间」时，它其实是二级单位 ⇒ 提出来独立成组，
+                //   不能当班组（否则覆盖率分母里会凭空多出几个"车间班组"，
+                //   而且会被挂错到前面那个车间名下，例如
+                //   `兰州工务段~西固城线路车间~兰州北线路车间` 应拆成两个车间）。
+                //   车间之后的班组（第 4 段起）跟在它后面归到该车间。
+                var groups = [{ u: unit, d: dept, teams: [] }], cur = groups[0];
                 for (var k = deptIdx + 1; k < lv.length; k++) {
-                    lv[k].forEach(function (t) { if (teams.indexOf(t) < 0) teams.push(t); });
+                    lv[k].forEach(function (t) {
+                        if (/车间/.test(t)) {
+                            if (t === cur.d) return;
+                            var g = null;
+                            for (var i = 0; i < groups.length; i++) { if (groups[i].d === t) { g = groups[i]; break; } }
+                            if (!g) { g = { u: unit, d: t, teams: [] }; groups.push(g); }
+                            cur = g;
+                            return;
+                        }
+                        if (cur.teams.indexOf(t) < 0) cur.teams.push(t);
+                    });
                 }
-                return issueMakeOrgResult(unit, dept, teams, raw);
+                return issueMakeOrgGroups(groups, raw);
             }
             // 【2026-12-02 机构字典】从 `~` 规范写法里学习两件事：
             //   · level：机构名 → 层级（一级=1、二级=2、三级=3）；

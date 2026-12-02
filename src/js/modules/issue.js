@@ -374,6 +374,11 @@
             //   含 ~ 的规范写法一律按位置定层级，不看后缀。
             var DS_UNIT_STRONG = /(段|公司|处|局)$/;
             var DS_UNIT_WEAK = /(中心|车站|所|部)$/;
+            // 二级单位判定：只有**末两个字正好是「车间」**才算；
+            //   「车间办」「车间组」是二级单位下的另一种叫法，仍按班组（三级）处理。
+            function issueIsWorkshopName(s) {
+                return /车间$/.test(String(s || ''));
+            }
             // （完整路径在 issueMakeOrgGroups 里统一生成，见下方）
             // 【2026-12-01 三级补全】台账里大量机构只写到科室/车间（如 `天水车站~技术信息设备科`），
             //   三级留空会让这个机构在"班组覆盖"口径里永远不出现 ⇒ 漏统计。
@@ -455,7 +460,7 @@
                 var groups = [{ u: unit, d: dept, teams: [] }], cur = groups[0];
                 for (var k = deptIdx + 1; k < lv.length; k++) {
                     lv[k].forEach(function (t) {
-                        if (/车间/.test(t)) {
+                        if (issueIsWorkshopName(t)) {
                             if (t === cur.d) return;
                             var g = null;
                             for (var i = 0; i < groups.length; i++) { if (groups[i].d === t) { g = groups[i]; break; } }
@@ -489,7 +494,7 @@
                     // 逗号串里再遇到它就会被错挂到别的车间下（兰州北线路车间 / 永登线路车间就是这么被串进去的）。
                     p.teams.forEach(function (t) {
                         if (!t || t === p.d) return;
-                        if (/车间|车队$/.test(t) || /(科|室)$/.test(t)) return;
+                        if (issueIsWorkshopName(t) || /(车队|科|室)$/.test(t)) return;
                         m3[t] = 1;
                         if (p.d && !owner[t]) owner[t] = p.d;
                     });
@@ -521,7 +526,7 @@
             function issueGuessLevel(s, hasUnit) {
                 if (!s) return 0;
                 if (DS_UNIT_STRONG.test(s)) return 1;                       // 段/公司/处/局
-                if (/车间/.test(s)) return 2;                               // 车间
+                if (issueIsWorkshopName(s)) return 2;                       // …车间（车间办/车间组不算）
                 if (/(中心|所|车站|部)$/.test(s)) return hasUnit ? 2 : 1;    // 所/中心/车站：没单位时先当单位
                 if (/(科|室|队)$/.test(s)) return 2;                         // 科室/车队
                 if (/(工区|班组|组|班|站)$/.test(s)) return 3;               // 工区/班组
@@ -566,8 +571,9 @@
                     }
                     if (lv === 3) {
                         // 防御：名字本身就是二级特征（…车间 / …科 / …车队）时，字典的"三级"结论不可信，
-                        //   按二级处理 —— 保证「兰州北线路车间」「永登线路车间」永远单独成车间。
-                        if (/车间/.test(s) || /(科|室|车队)$/.test(s)) { ensureGroup(s); return; }
+                        //   按二级处理 —— 保证「兰州北线路车间」「永登线路车间」永远单独成车间；
+                        //   「车间办」「车间组」不是二级，仍按班组。
+                        if (issueIsWorkshopName(s) || /(科|室|车队)$/.test(s)) { ensureGroup(s); return; }
                         var owner = issueOrgOwnerOf(s);
                         if (owner) { addTeam(ensureGroup(owner), s); return; }          // 字典里有归属 ⇒ 回自己的车间
                         if (groups.length) addTeam(groups[groups.length - 1], s);      // 否则跟随最近的二级

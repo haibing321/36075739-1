@@ -369,40 +369,12 @@
             function issueIsPersonToken(s) {
                 return /(管理|干部|人员|职工|负责人|主任|书记|段长|科长|工长|班长|安全员|技术员)$/.test(String(s || ''));
             }
-            // 一级单位命名特征，分两档：
-            //   强特征（段/公司/处/局）几乎不可能是科室；
-            //   弱特征（中心/车站/所/部）也常是独立单位 —— 兰州物流中心、银川车站、
-            //   工程管理所、调度所、疾病预防控制所、银川/兰州工程建设指挥部（以「部」结尾），
-            //   不能因为它们以「中心/所/部」结尾就贬成科室或班组。
+            // 一级单位命名特征，只在"逗号分隔、没有 ~ 分隔符"的兜底解析里用：
+            //   强特征（段/公司/处/局）优先认领；弱特征（中心/车站/所/部）在找不到强特征时兜底。
+            //   含 ~ 的规范写法一律按位置定层级，不看后缀。
             var DS_UNIT_STRONG = /(段|公司|处|局)$/;
             var DS_UNIT_WEAK = /(中心|车站|所|部)$/;
-            function issueIsUnitOrg(s) {
-                if (!s) return false;
-                return DS_UNIT_STRONG.test(s) || DS_UNIT_WEAK.test(s);
-            }
-            // 像不像"二级及更细"的机构（车间 / 科室 / 班组）—— 用来识别"这行漏写了单位层级"
-            function issueIsSubOrg(s) {
-                if (!s) return false;
-                if (issueIsUnitOrg(s)) return false;   // 先按单位特征认领（兰州物流中心 = 单位）
-                if (/车间/.test(s)) return true;
-                return /(工区|班组|组|队|所|班|科|室|部)$/.test(s);
-            }
-            // 像不像"三级（最细）"机构 —— 车站是中间层，不算班组；
-            //   「所/部/中心」多为独立单位（调度所、工程建设指挥部），也不能当班组。
-            function issueIsTeamOrg(s) {
-                if (!s) return false;
-                if (/车间/.test(s) || /车站/.test(s)) return false;
-                if (DS_UNIT_STRONG.test(s) || DS_UNIT_WEAK.test(s)) return false;
-                return /(工区|班组|组|队|所|班)$/.test(s);
-            }
-            // 把一条解析结果整理成"完整路径"数组，便于外部按路径消费
-            function issueBuildOrgPaths(unit, dept, teams) {
-                var mk = function (t) {
-                    return { u: unit, d: dept, t: t, path: [unit, dept, t].filter(Boolean).join('~') };
-                };
-                if (!teams || !teams.length) return [mk('')];
-                return teams.map(mk);
-            }
+            // （完整路径在 issueMakeOrgGroups 里统一生成，见下方）
             // 【2026-12-01 三级补全】台账里大量机构只写到科室/车间（如 `天水车站~技术信息设备科`），
             //   三级留空会让这个机构在"班组覆盖"口径里永远不出现 ⇒ 漏统计。
             //   规则：有二级、缺三级时，用二级名补成第三级 ——
@@ -424,26 +396,46 @@
                 if (!signalCtx) return t;
                 return t.replace(/检修/g, '信号');
             }
-            // 统一收尾：补全三级 + 班组名归一 + 去重 + 生成完整路径（两条解析分支共用，保证口径一致）
-            function issueMakeOrgResult(unit, dept, teams, raw) {
-                var t = issueFillThirdLevel(dept, teams), norm = [];
-                t.forEach(function (x) {
-                    var n = issueNormalizeTeamName(unit, dept, x);
-                    // 归一后可能重名（`检修二工区,信号二工区` 是同一个工区），这里去重
-                    if (n && norm.indexOf(n) < 0) norm.push(n);
+            // 统一收尾：补全三级 + 班组名归一 + 去重 + 生成完整路径。
+            //   支持**多组**：一条记录里逗号并列了多个车间/科室时，会产出多组
+            //   （groups），每组各自补三级、各自生成路径，统计时分别落到各自的车间下。
+            function issueMakeOrgGroups(groups, raw) {
+                var norm = [];
+                (groups || []).forEach(function (g) {
+                    var t = issueFillThirdLevel(g.d, g.teams), ts = [];
+                    t.forEach(function (x) {
+                        var n = issueNormalizeTeamName(g.u, g.d, x);
+                        // 归一后可能重名（`检修二工区,信号二工区` 是同一个工区），这里去重
+                        if (n && ts.indexOf(n) < 0) ts.push(n);
+                    });
+                    if (g.d || ts.length) norm.push({ u: g.u || '', d: g.d || '', teams: ts });
                 });
-                return { u: unit, d: dept, teams: norm, paths: issueBuildOrgPaths(unit, dept, norm), raw: raw };
+                if (!norm.length) return null;
+                var paths = [];
+                norm.forEach(function (g) {
+                    (g.teams.length ? g.teams : ['']).forEach(function (t) {
+                        paths.push({ u: g.u, d: g.d, t: t, path: [g.u, g.d, t].filter(Boolean).join('~') });
+                    });
+                });
+                var head = norm[0];
+                return { u: head.u, d: head.d, teams: head.teams, groups: norm, paths: paths, raw: raw };
             }
-            // 【2026-12-01 路径解析】按 `~` 分层：**位置即层级**
-            //   第 1 层 = 一级单位（段 / 公司 / 处 / 局 / 车站…）
-            //   第 2 层 = 二级单位（车间 / 科室 / 车站）
-            //   第 3 层及以后 = 三级单位（工区 / 班组）
-            //   第 3 层里若用逗号并列了多个班组 ⇒ **展开成多条完整路径（前缀继承）**：
-            //     `定西工务段~洛门线路车间~洛门钢轨修理工区,武山维修工区`
-            //   ⇒ `定西工务段~洛门线路车间~洛门钢轨修理工区`
-            //     `定西工务段~洛门线路车间~武山维修工区`
+            function issueMakeOrgResult(unit, dept, teams, raw) {
+                return issueMakeOrgGroups([{ u: unit, d: dept, teams: teams }], raw);
+            }
+            // 【2026-12-02 统一规则】按 `~` 分层解析，**位置即层级，全单位通用、不看后缀**：
+            //   第 1 段 = 一级单位；第 2 段 = 二级单位（科室 / 车间 / 车队 / 车站…）；
+            //   第 3 段及以后 = 班组。
+            //   · 只写到前两级时，收尾会**自动补第三级 = 第二级同名**（仍按该科室/车间统计）：
+            //       `天水车站~技术信息设备科` ⇒ `天水车站~技术信息设备科~技术信息设备科`
+            //   · 第 3 段里用逗号并列多个班组 ⇒ **展开成多条完整路径（前缀继承）**：
+            //       `定西工务段~洛门线路车间~洛门钢轨修理工区,武山维修工区`
+            //     ⇒ `定西工务段~洛门线路车间~洛门钢轨修理工区`
+            //       `定西工务段~洛门线路车间~武山维修工区`
             //   例：`银川车站~中卫南车站~中卫南站日勤班组`
-            //   ⇒ 单位=银川车站、二级=中卫南车站、班组=中卫南站日勤班组（「车站」结尾不会被误判成班组）
+            //   ⇒ 单位=银川车站、二级=中卫南车站、班组=中卫南站日勤班组
+            //   例：`西宁客运段~高铁二队~动车一组`
+            //   ⇒ 单位=西宁客运段、二级=高铁二队、班组=动车一组
             function issueSplitOrgByPath(raw) {
                 var levels = raw.split(DS_PATH_SEP).map(function (s) { return s.trim(); }).filter(Boolean);
                 if (levels.length < 2) return null;
@@ -452,29 +444,83 @@
                         .filter(Boolean).filter(function (s) { return !issueIsPersonToken(s); });
                 }).filter(function (g) { return g.length; });
                 if (lv.length < 2) return null;
-                var unit = '', dept = '', i = 1;
-                // 第 1 层若像车间/班组 ⇒ 这行漏写了单位层级，整段前移一位（单位后面用映射补全）
-                if (issueIsSubOrg(lv[0][0])) dept = lv[0][0];
-                else unit = lv[0][0];
-                // 第 2 层若明显是班组（如 `某段~某工区`）⇒ 没有二级，直接并入三级
-                if (lv[1] && !dept && !issueIsTeamOrg(lv[1][0])) { dept = lv[1][0]; i = 2; }
+                // 位置即层级，不看后缀：第 1 段一级单位、第 2 段二级、第 3 段起班组。
+                //   唯一容错：第 1 段含「车间」说明这行漏写了单位层，二级前移到第 1 段
+                //   （单位名留空，由「车间→段」映射补全）。
+                var deptIdx = /车间/.test(lv[0][0]) ? 0 : 1;
+                var unit = deptIdx === 1 ? lv[0][0] : '';
+                var dept = lv[deptIdx] ? lv[deptIdx][0] : '';
                 var teams = [];
-                for (var k = i; k < lv.length; k++) {
+                for (var k = deptIdx + 1; k < lv.length; k++) {
                     lv[k].forEach(function (t) { if (teams.indexOf(t) < 0) teams.push(t); });
-                }
-                // 兜底修正：`~` 场景下三级里混进车间名（层级写反）时把车间提回二级，避免班组分母虚增
-                for (var m = 0; m < teams.length; m++) {
-                    if (/车间/.test(teams[m]) && !/车间/.test(dept)) {
-                        if (dept) teams.push(dept);
-                        dept = teams[m];
-                        teams.splice(m, 1);
-                        break;
-                    }
                 }
                 return issueMakeOrgResult(unit, dept, teams, raw);
             }
+            // 【2026-12-02 机构字典】从 `~` 规范写法里学习两件事：
+            //   · level：机构名 → 层级（一级=1、二级=2、三级=3）；
+            //   · owner：班组名 → 所属二级单位。
+            //   逗号写法里每个名字靠它定级/定归属 —— 在别处已经被归好的，就沿用同一归属，
+            //   不再按后缀猜。例：某条写过 `兰州北线路车间` 是二级，
+            //   那么 `西固城线路车间,兰州北线路车间` 里的后者会**单独成一个车间**，
+            //   不会被塞进西固城线路车间的班组里。
+            var _orgDict = null, _orgDictKey = '';
+            function issueOrgDictBuild() {
+                var m1 = {}, m2 = {}, m3 = {}, owner = {}, level = {};
+                dataCache.forEach(function (row) {
+                    var p = issueSplitOrgByPath(String(row.unit || ''));
+                    if (!p) return;
+                    if (p.u) m1[p.u] = 1;
+                    if (p.d) m2[p.d] = 1;
+                    // 补全出来的三级与二级同名，不能反把二级标成三级。
+                    // 另外「…车间 / …科 / …车队」这类名字本身就带二级特征，
+                    // 即使台账把它写在了第三段，也不能学成班组 —— 否则脏数据会污染字典，
+                    // 逗号串里再遇到它就会被错挂到别的车间下（兰州北线路车间 / 永登线路车间就是这么被串进去的）。
+                    p.teams.forEach(function (t) {
+                        if (!t || t === p.d) return;
+                        if (/车间|车队$/.test(t) || /(科|室)$/.test(t)) return;
+                        m3[t] = 1;
+                        if (p.d && !owner[t]) owner[t] = p.d;
+                    });
+                });
+                // 优先级 一级 > 二级 > 三级（同名时取更靠上的层级）
+                Object.keys(m3).forEach(function (k) { level[k] = 3; });
+                Object.keys(m2).forEach(function (k) { level[k] = 2; });
+                Object.keys(m1).forEach(function (k) { level[k] = 1; });
+                return { level: level, owner: owner };
+            }
+            function issueOrgDict() {
+                var n = dataCache.length;
+                var key = n + '|' + (n ? ((dataCache[0] && dataCache[0].id) + ':' + (dataCache[n - 1] && dataCache[n - 1].id)) : '');
+                if (!_orgDict || _orgDictKey !== key) {
+                    _orgDictKey = key;
+                    _orgDict = issueOrgDictBuild();
+                }
+                return _orgDict;
+            }
+            function issueOrgLevelOf(name) {
+                if (!name) return 0;
+                return issueOrgDict().level[name] || 0;
+            }
+            function issueOrgOwnerOf(name) {
+                if (!name) return '';
+                return issueOrgDict().owner[name] || '';
+            }
+            // 名称特征兜底定级（字典里没收录时用）：1=单位、2=二级、3=班组、0=判不出
+            function issueGuessLevel(s, hasUnit) {
+                if (!s) return 0;
+                if (DS_UNIT_STRONG.test(s)) return 1;                       // 段/公司/处/局
+                if (/车间/.test(s)) return 2;                               // 车间
+                if (/(中心|所|车站|部)$/.test(s)) return hasUnit ? 2 : 1;    // 所/中心/车站：没单位时先当单位
+                if (/(科|室|队)$/.test(s)) return 2;                         // 科室/车队
+                if (/(工区|班组|组|班|站)$/.test(s)) return 3;               // 工区/班组
+                return 0;
+            }
             // 统一入口：含 `~` 的按位置分层（三级并列会展开成多条路径）；
-            //   否则按名称识别层级（逗号分隔、层级乱序的真实台账写法）。
+            //   否则是逗号分隔的写法 —— **逐名字定级后再分组归类**：
+            //     · 遇到二级（车间/科室/车队）就开一个新组，不并进上一个车间；
+            //     · 遇到三级（工区/班组）先看字典里记的归属车间，没有归属才跟随最近的二级。
+            //   这样 `西固城线路车间,兰州北线路车间,永登线路车间` 会归成 3 个车间，
+            //   而不是把「兰州北线路车间」「永登线路车间」塞进西固城线路车间的班组里。
             function issueSplitOrg(rawUnit) {
                 var raw = String(rawUnit || '').replace(/\s+/g, ' ').trim();
                 if (!raw) return null;
@@ -484,28 +530,45 @@
                 if (!segs.length) return null;
                 var seen = {}, uniq = [];
                 segs.forEach(function (s) { if (!seen[s]) { seen[s] = 1; uniq.push(s); } });
-                // 单位识别：先认强特征（段/公司/处/局），没有再认弱特征（中心/车站），
-                //   否则「兰州物流中心」会被当成科室，整串机构全挂到「（未标注单位）」下。
-                var unit = '';
+                var unit = '', groups = [], byDept = {}, pending = [];
+                var ensureGroup = function (d) {
+                    var key = d || '';
+                    if (!byDept[key]) { byDept[key] = { u: unit, d: d || '', teams: [] }; groups.push(byDept[key]); }
+                    return byDept[key];
+                };
+                var addTeam = function (g, t) { if (g.teams.indexOf(t) < 0) g.teams.push(t); };
                 uniq.forEach(function (s) {
-                    if (unit || issueIsPersonToken(s)) return;
-                    if (DS_UNIT_STRONG.test(s)) unit = s;
+                    if (issueIsPersonToken(s)) return;
+                    var lv = issueOrgLevelOf(s);
+                    if (!lv) lv = issueGuessLevel(s, !!unit);
+                    if (lv === 1) {
+                        // 一级单位统一挂到整条记录上，晚出现的也回填到前面已建的组
+                        if (!unit) { unit = s; groups.forEach(function (g) { g.u = unit; }); }
+                        return;
+                    }
+                    if (lv === 2) {
+                        var g2 = ensureGroup(s);
+                        // 先出现的、归属不明的班组（乱序写法），归到这个车间下
+                        if (pending.length) { pending.forEach(function (t) { addTeam(g2, t); }); pending = []; }
+                        return;
+                    }
+                    if (lv === 3) {
+                        // 防御：名字本身就是二级特征（…车间 / …科 / …车队）时，字典的"三级"结论不可信，
+                        //   按二级处理 —— 保证「兰州北线路车间」「永登线路车间」永远单独成车间。
+                        if (/车间/.test(s) || /(科|室|车队)$/.test(s)) { ensureGroup(s); return; }
+                        var owner = issueOrgOwnerOf(s);
+                        if (owner) { addTeam(ensureGroup(owner), s); return; }          // 字典里有归属 ⇒ 回自己的车间
+                        if (groups.length) addTeam(groups[groups.length - 1], s);      // 否则跟随最近的二级
+                        else pending.push(s);                                          // 二级还没出现 ⇒ 先挂着
+                        return;
+                    }
+                    // 判不出层级：有二级就挂到最近的二级下，没有就自成二级
+                    if (groups.length) addTeam(groups[groups.length - 1], s);
+                    else ensureGroup(s);
                 });
-                if (!unit) {
-                    uniq.forEach(function (s) {
-                        if (unit || issueIsPersonToken(s) || /车间/.test(s)) return;
-                        if (DS_UNIT_WEAK.test(s)) unit = s;
-                    });
-                }
-                var dept = '', teams = [];
-                uniq.forEach(function (s) {
-                    if (s === unit || issueIsPersonToken(s)) return;
-                    if (!dept && /车间/.test(s)) { dept = s; return; }
-                    if (!dept && /(科|中心|室|部)$/.test(s)) { dept = s; return; }
-                    if (/(工区|班组|组|队|所|班|站)$/.test(s)) { teams.push(s); return; }
-                    if (!dept) dept = s; else teams.push(s);
-                });
-                return issueMakeOrgResult(unit, dept, teams, raw);
+                // 整串都没有二级（只写了工区）：兜底成"未细分科室/车间"下的一组
+                if (pending.length) { var gp = ensureGroup(''); pending.forEach(function (t) { addTeam(gp, t); }); }
+                return issueMakeOrgGroups(groups, raw);
             }
             // 「车间/科室 → 段」映射：用于补全只写了车间、没写单位名的行，
             //   避免同一个车间在不同行里被拆成"(未标注单位)"和真实段名两个单位。
@@ -513,17 +576,24 @@
                 var m = {};
                 dataCache.forEach(function (d) {
                     var p = issueSplitOrg(d.unit);
-                    if (p && p.u && p.d && !m[p.d]) m[p.d] = p.u;
+                    if (!p) return;
+                    var gs = (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d }];
+                    gs.forEach(function (g) {
+                        var un = g.u || p.u;
+                        if (un && g.d && !m[g.d]) m[g.d] = un;
+                    });
                 });
                 return m;
             }
-            // 二级机构归类：名称里带「车间」的算车间，带「科」或「中心/室/部」的算科室；
+            // 二级机构归类：名称里带「车间」的算车间，带「科」或「中心/室/部」的算科室，
+            //   末位带「队」的算「队」（客运段的高铁二队 / 西宁车队）；
             //   两端都没有（如"运用"）按车间算 —— 铁路站段里这类称呼多为车间序列。
             function issueDeptKind(name) {
                 if (!name) return '';
                 if (/车间/.test(name)) return '车间';
                 if (/科/.test(name)) return '科室';
                 if (/(中心|室|部)$/.test(name)) return '科室';
+                if (/队$/.test(name)) return '队';
                 return '车间';
             }
             function issueRowYear(d) {
@@ -531,46 +601,57 @@
                 return m ? parseInt(m[1], 10) : 0;
             }
             // 建模型：一次遍历上一年（建骨架）+ 一次遍历所选年（累计实检）
+            //   一条记录可能解析出**多个组**（逗号并列了多个车间），每组各自落到自己的车间下；
+            //   单位条数/记录条数仍按记录去重计数，不随组数翻倍。
             function issueCoverageModel(year, unitFilter) {
                 var baseYear = year - 1, units = {}, baseHit = 0, rows = 0;
                 // 先学「车间 → 段」映射，补全只写了车间的行（否则同一车间会分裂成两个单位）
                 var dept2unit = issueBuildDept2Unit();
-                var resolveUnit = function (p) { return p.u || dept2unit[p.d] || '（未标注单位）'; };
+                var groupsOf = function (p) { return (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d, teams: p.teams }]; };
+                var resolveUnit = function (g, p) { return g.u || p.u || dept2unit[g.d] || '（未标注单位）'; };
                 dataCache.forEach(function (d) {
                     if (issueRowYear(d) !== baseYear) return;
                     var p = issueSplitOrg(d.unit);
                     if (!p) return;
-                    p.u = resolveUnit(p);
-                    if (unitFilter && p.u !== unitFilter) return;
-                    baseHit++;
-                    var U = units[p.u] || (units[p.u] = { name: p.u, depts: {}, base: true });
-                    var dn = p.d || '（未细分科室/车间）';
-                    var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: p.d ? issueDeptKind(p.d) : '', teams: {}, count: 0, base: true });
-                    p.teams.forEach(function (tn) {
-                        D.teams[tn] = D.teams[tn] || { name: tn, count: 0, base: true };
+                    var hit = false;
+                    groupsOf(p).forEach(function (g) {
+                        var un = resolveUnit(g, p);
+                        if (unitFilter && un !== unitFilter) return;
+                        hit = true;
+                        var U = units[un] || (units[un] = { name: un, depts: {}, base: true });
+                        var dn = g.d || '（未细分科室/车间）';
+                        var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: g.d ? issueDeptKind(g.d) : '', teams: {}, count: 0, base: true });
+                        g.teams.forEach(function (tn) {
+                            D.teams[tn] = D.teams[tn] || { name: tn, count: 0, base: true };
+                        });
                     });
+                    if (hit) baseHit++;
                 });
                 dataCache.forEach(function (d) {
                     if (issueRowYear(d) !== year) return;
                     var p = issueSplitOrg(d.unit);
                     if (!p) return;
-                    p.u = resolveUnit(p);
-                    if (unitFilter && p.u !== unitFilter) return;
-                    rows++;
-                    var U = units[p.u] || (units[p.u] = { name: p.u, depts: {} });
-                    var dn = p.d || '（未细分科室/车间）';
-                    var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: p.d ? issueDeptKind(p.d) : '', teams: {}, count: 0 });
-                    // 一条记录只给科室/车间 +1 次；班组则**逐个 +1**（一行写了两个工区 = 覆盖了两个班组）
-                    D.count++;
-                    U.count = (U.count || 0) + 1;
-                    var dt = String(d.datetime || '');
-                    if (!D.last || dt > D.last) D.last = dt;
-                    if (!U.last || dt > U.last) U.last = dt;
-                    p.teams.forEach(function (tn) {
-                        var T = D.teams[tn] || (D.teams[tn] = { name: tn, count: 0 });
-                        T.count++;
-                        if (!T.last || dt > T.last) T.last = dt;
+                    var hit = false, seenUnits = {}, dt = String(d.datetime || '');
+                    groupsOf(p).forEach(function (g) {
+                        var un = resolveUnit(g, p);
+                        if (unitFilter && un !== unitFilter) return;
+                        hit = true;
+                        var U = units[un] || (units[un] = { name: un, depts: {} });
+                        var dn = g.d || '（未细分科室/车间）';
+                        var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: g.d ? issueDeptKind(g.d) : '', teams: {}, count: 0 });
+                        // 每个组（车间）各 +1 次；班组则**逐个 +1**（一行写了两个工区 = 覆盖了两个班组）
+                        D.count++;
+                        // 单位条数按记录去重：同一条记录涉及同一单位的多个车间只算 1 条
+                        if (!seenUnits[un]) { seenUnits[un] = 1; U.count = (U.count || 0) + 1; }
+                        if (!D.last || dt > D.last) D.last = dt;
+                        if (!U.last || dt > U.last) U.last = dt;
+                        g.teams.forEach(function (tn) {
+                            var T = D.teams[tn] || (D.teams[tn] = { name: tn, count: 0 });
+                            T.count++;
+                            if (!T.last || dt > T.last) T.last = dt;
+                        });
                     });
+                    if (hit) rows++;
                 });
                 // 上一年完全没有数据（首次使用）⇒ 退化为"以本年为基线"，否则分母为 0 会算成 0%
                 //   界面会明确提示这一降级，不会让人误以为覆盖率真的归零。
@@ -705,7 +786,11 @@
                     var y = issueRowYear(d);
                     if (y !== year && y !== baseYear) return;
                     var p = issueSplitOrg(d.unit);
-                    if (p) unitSet[p.u || _d2uRender[p.d] || '（未标注单位）'] = 1;
+                    if (!p) return;
+                    var gs = (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d }];
+                    gs.forEach(function (g) {
+                        unitSet[g.u || p.u || _d2uRender[g.d] || '（未标注单位）'] = 1;
+                    });
                 });
                 var unitList = Object.keys(unitSet).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
                 if (_covState.unit && unitList.indexOf(_covState.unit) < 0) _covState.unit = '';

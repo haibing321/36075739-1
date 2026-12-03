@@ -351,6 +351,11 @@
             //   若上一年完全没有数据（首次使用），退化为"以本年为基线"并在界面明确标注。
             // ════════════════════════════════════════════════════════════════════════
             var _covState = { unit: '', year: 0 };
+            // 【2026-12-02】覆盖情况里「检查条数」可点开看具体问题：渲染时把该机构的命中记录
+            //   按「层级|单位|科室|班组」缓存，DOM 上只挂这个 key（机构名里可能带引号，
+            //   直接拼进 onclick 会截断属性）。用 key 而非下标，是为了折叠屏 page-state
+            //   还原 innerHTML 后即使缓存重建顺序变了，也不会点 A 单位弹 B 单位的明细。
+            var _covHits = {};
             // 【2026-12-01 真数据修正】机构名解析：真实台账里 unit 很少写成 `单位~车间~班组`，
             //   大量是**逗号分隔、层级顺序不固定**（甚至末尾多一个中文逗号），例如：
             //     `大武口线路车间,大武口道岔维修工区`
@@ -659,13 +664,15 @@
                         var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: g.d ? issueDeptKind(g.d) : '', teams: {}, count: 0 });
                         // 每个组（车间）各 +1 次；班组则**逐个 +1**（一行写了两个工区 = 覆盖了两个班组）
                         D.count++;
+                        (D.hits = D.hits || []).push(d);      // 明细：点条数能看具体问题
                         // 单位条数按记录去重：同一条记录涉及同一单位的多个车间只算 1 条
-                        if (!seenUnits[un]) { seenUnits[un] = 1; U.count = (U.count || 0) + 1; }
+                        if (!seenUnits[un]) { seenUnits[un] = 1; U.count = (U.count || 0) + 1; (U.hits = U.hits || []).push(d); }
                         if (!D.last || dt > D.last) D.last = dt;
                         if (!U.last || dt > U.last) U.last = dt;
                         g.teams.forEach(function (tn) {
                             var T = D.teams[tn] || (D.teams[tn] = { name: tn, count: 0 });
                             T.count++;
+                            (T.hits = T.hits || []).push(d);
                             if (!T.last || dt > T.last) T.last = dt;
                         });
                     });
@@ -695,18 +702,18 @@
                             var T = D.teams[tn];
                             // 分母只算上一年出现过的班组；本年度新设的班组照常列出（标"新增"），不参与覆盖率计算
                             if (T.base) { tE++; if (T.count > 0) { tC++; tCov++; } }
-                            teams.push({ name: tn, count: T.count, last: T.last || '', isNew: !T.base });
+                            teams.push({ name: tn, count: T.count, last: T.last || '', isNew: !T.base, hits: T.hits || [] });
                         });
                         teams.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
                         if (D.base) { dExp++; if (D.count > 0) dCov++; }
-                        depts.push({ name: D.name, kind: D.kind, count: D.count || 0, last: D.last || '', teams: teams, teamExp: tE, teamCov: tC, isNew: !D.base });
+                        depts.push({ name: D.name, kind: D.kind, count: D.count || 0, last: D.last || '', teams: teams, teamExp: tE, teamCov: tC, isNew: !D.base, hits: D.hits || [] });
                         tExp += tE;
                     });
                     depts.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
                     if (U.base) { tot.expectUnits++; if ((U.count || 0) > 0) tot.coveredUnits++; }
                     tot.expectDepts += dExp; tot.coveredDepts += dCov;
                     tot.expectTeams += tExp; tot.coveredTeams += tCov;
-                    list.push({ name: U.name, count: U.count || 0, last: U.last || '', depts: depts, deptExp: dExp, deptCov: dCov, teamExp: tExp, teamCov: tCov });
+                    list.push({ name: U.name, count: U.count || 0, last: U.last || '', depts: depts, deptExp: dExp, deptCov: dCov, teamExp: tExp, teamCov: tCov, hits: U.hits || [] });
                 });
                 list.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
                 return { year: year, baseYear: baseYear, baseHit: baseHit, baselineFallback: baseHit === 0, totals: tot, units: list };
@@ -721,6 +728,74 @@
                     + '<div style="background:#f1f5f9;border-radius:6px;height:6px;margin-top:8px;overflow:hidden"><div class="stats-bar-fill" data-w="' + p + '%" style="width:' + p + '%;height:100%;background:' + color + ';border-radius:6px"></div></div>'
                     + '</div>';
             }
+            // ── 覆盖情况：检查条数 → 具体问题明细 ───────────────────────────────
+            //   条数 > 0 时渲染成蓝色可点链接，点开弹窗按时间倒序列出该机构的检查记录；
+            //   0 条保持红字不可点（本来就没有明细可看）。
+            function issueCovCount(cnt, hits, title, sub, key) {
+                var n = cnt || 0;
+                if (!n || !hits || !hits.length) return '<span style="color:#dc2626">' + n + '</span>';
+                key = key || title || '';
+                _covHits[key] = { title: title || '', sub: sub || '', rows: hits.slice() };
+                return '<span class="issue-cov-n" data-k="' + escapeHtml(key) + '" onclick="issueCovDetail(this)" title="点击查看具体问题">' + n + '</span>';
+            }
+            function issueXzColor(xz) {
+                var s = String(xz || '');
+                if (s.indexOf('红线') >= 0) return { bg: '#fef2f2', fg: '#991b1b' };
+                if (s.indexOf('A') >= 0) return { bg: '#fef2f2', fg: '#dc2626' };
+                if (s.indexOf('B') >= 0) return { bg: '#fffbeb', fg: '#d97706' };
+                if (s.indexOf('C') >= 0) return { bg: '#eff6ff', fg: '#2563eb' };
+                return { bg: '#f1f5f9', fg: '#64748b' };
+            }
+            function issueEnsureCovModal() {
+                var el = document.getElementById('issue-covDetailModal');
+                if (el) return el;
+                el = document.createElement('div');
+                el.id = 'issue-covDetailModal';
+                el.className = 'modal';
+                el.innerHTML = '<div class="modal-content wide" style="max-width:840px">'
+                    + '<div class="modal-header"><div class="modal-title" id="issue-covDetailTitle">检查明细</div>'
+                    + '<button class="modal-close" onclick="closeModal(\'issue-covDetailModal\')" title="关闭">×</button></div>'
+                    + '<div class="modal-body" id="issue-covDetailBody" style="padding:16px 20px;background:#f8fafc"></div>'
+                    + '<div class="modal-footer"><button class="btn btn-secondary" onclick="closeModal(\'issue-covDetailModal\')">关闭</button></div>'
+                    + '</div>';
+                (document.body || document.documentElement).appendChild(el);
+                return el;
+            }
+            window.issueCovDetail = function (el) {
+                var key = (el && el.getAttribute) ? (el.getAttribute('data-k') || '') : '';
+                var e = _covHits[key];
+                if (!e) {
+                    // page-state 还原过 DOM（折叠屏恢复等）时缓存会丢，重渲染后让用户再点一次即可
+                    if (window.issueRenderCoverage) window.issueRenderCoverage();
+                    if (window.showToast) window.showToast('明细列表已刷新，请重新点击条数', true, 3000);
+                    return;
+                }
+                var rows = e.rows.slice().sort(function (a, b) {
+                    return String(b.datetime || '').localeCompare(String(a.datetime || ''));
+                });
+                var html = '<div style="font-size:0.75rem;color:#64748b;margin-bottom:10px">'
+                    + (e.sub ? escapeHtml(e.sub) + ' · ' : '')
+                    + '共 <strong style="color:#2563eb">' + rows.length + '</strong> 条记录（按检查时间倒序）</div>'
+                    + '<div style="display:flex;flex-direction:column;gap:8px">';
+                rows.forEach(function (r, i) {
+                    var xz = getXingzhi(r), st = issueXzColor(xz);
+                    html += '<div style="border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;background:#fff">'
+                        + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">'
+                        + '<span style="font-size:0.68rem;color:#cbd5e1">#' + (i + 1) + '</span>'
+                        + '<span style="font-size:0.72rem;color:#475569">' + escapeHtml(String(r.datetime || '').slice(0, 16) || '无日期') + '</span>'
+                        + '<span style="font-size:0.66rem;padding:1px 6px;border-radius:999px;background:' + st.bg + ';color:' + st.fg + '">' + escapeHtml(xz) + '</span>'
+                        + (r.category ? '<span style="font-size:0.66rem;padding:1px 6px;border-radius:999px;background:#f1f5f9;color:#475569">' + escapeHtml(r.category) + '</span>' : '')
+                        + '</div>'
+                        + '<div style="font-size:0.78rem;color:#1e293b;line-height:1.6;white-space:pre-wrap;word-break:break-word">' + escapeHtml(r.content || '（无问题描述）') + '</div>'
+                        + (r.unit ? '<div style="font-size:0.68rem;color:#94a3b8;margin-top:6px;word-break:break-all">📍 ' + escapeHtml(r.unit) + '</div>' : '')
+                        + '</div>';
+                });
+                html += '</div>';
+                issueEnsureCovModal();
+                document.getElementById('issue-covDetailTitle').innerHTML = escapeHtml(e.title || '检查明细');
+                document.getElementById('issue-covDetailBody').innerHTML = html;
+                openModal('issue-covDetailModal');
+            };
             window.issueCoverageSet = function (k, v) {
                 if (k === 'unit') _covState.unit = v || '';
                 else if (k === 'year') _covState.year = parseInt(v, 10) || 0;
@@ -779,6 +854,7 @@
                 var container = document.getElementById('issue-breakdownContent');
                 if (!container) return;
                 issueSetActiveDimBtn('coverage');
+                _covHits = {};   // 明细缓存随本次渲染重建，保证 key 与 DOM 一致
 
                 var cy = new Date().getFullYear();
                 // 每年 1 月做的是**上一年度**统计；其它月份默认看本年。
@@ -816,7 +892,9 @@
                 var m = issueCoverageModel(year, _covState.unit);
                 var T = m.totals;
 
-                var html = '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;">';
+                var html = '<style>#issue-breakdownContent .issue-cov-n{color:#2563eb;font-weight:700;cursor:pointer;border-bottom:1px dashed #93c5fd;padding:0 1px;border-radius:2px}'
+                    + '#issue-breakdownContent .issue-cov-n:hover{background:#eff6ff;border-bottom-color:#2563eb}</style>';
+                html += '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;">';
                 // 筛选
                 html += '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">'
                     + '<span style="font-weight:700;font-size:0.85rem;color:#1e293b">🏢 各单位覆盖情况</span>'
@@ -859,7 +937,7 @@
                     + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">单位</th>'
                     + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">科室 / 车间</th>'
                     + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0">班组</th>'
-                    + '<th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">检查条数</th>'
+                    + '<th style="text-align:right;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap" title="点击条数可查看具体问题">检查条数</th>'
                     + '<th style="text-align:left;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">最近检查</th>'
                     + '<th style="text-align:center;padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap">覆盖</th>'
                     + '</tr></thead><tbody>';
@@ -868,13 +946,13 @@
                     var uCov = U.count > 0;
                     var uTag = '<span style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:0.68rem;background:' + (uCov ? '#ecfdf5' : '#fef2f2') + ';color:' + (uCov ? '#059669' : '#dc2626') + '">' + (uCov ? '已覆盖' : '未覆盖') + '</span>';
                     html += '<tr style="background:#f8fafc"><td style="padding:8px;font-weight:700;color:#1e293b;border-bottom:1px solid #e2e8f0">' + escapeHtml(U.name) + '</td>'
-                        + '<td colspan="5" style="padding:8px;color:#64748b;border-bottom:1px solid #e2e8f0">科室/车间 ' + U.deptCov + '/' + U.deptExp + '，班组 ' + U.teamCov + '/' + U.teamExp + '，共 ' + U.count + ' 条 ' + uTag + '</td></tr>';
+                        + '<td colspan="5" style="padding:8px;color:#64748b;border-bottom:1px solid #e2e8f0">科室/车间 ' + U.deptCov + '/' + U.deptExp + '，班组 ' + U.teamCov + '/' + U.teamExp + '，共 ' + issueCovCount(U.count, U.hits, U.name, '单位全部检查记录', 'U|' + U.name) + ' 条 ' + uTag + '</td></tr>';
                     U.depts.forEach(function (D) {
                         if (!D.teams.length) {
                             html += '<tr><td style="padding:6px 8px;border-bottom:1px solid #f1f5f9"></td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155">' + escapeHtml(D.name) + (D.kind ? '<span style="font-size:0.66rem;color:#94a3b8"> · ' + D.kind + '</span>' : '') + (D.isNew ? _newTag : '') + '</td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#cbd5e1">—</td>'
-                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right;color:' + (D.count ? '#0f172a' : '#dc2626') + '">' + D.count + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right">' + issueCovCount(D.count, D.hits, D.name + (D.kind ? ' · ' + D.kind : ''), U.name, 'D|' + U.name + '|' + D.name) + '</td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#64748b">' + escapeHtml(String(D.last || '').slice(0, 16)) + '</td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:center">' + (D.count > 0 ? '✅' : '❌') + '</td></tr>';
                             return;
@@ -885,7 +963,7 @@
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9"></td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155">' + (i === 0 ? escapeHtml(D.name) + (D.kind ? '<span style="font-size:0.66rem;color:#94a3b8"> · ' + D.kind + '</span>' : '') + (D.isNew ? _newTag : '') : '') + '</td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155">' + escapeHtml(Tm.name) + (Tm.isNew ? _newTag : '') + '</td>'
-                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right;color:' + (cov ? '#0f172a' : '#dc2626') + '">' + Tm.count + '</td>'
+                                + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:right">' + issueCovCount(Tm.count, Tm.hits, Tm.name + (Tm.isNew ? '（新增）' : ''), U.name + ' · ' + D.name, 'T|' + U.name + '|' + D.name + '|' + Tm.name) + '</td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#64748b">' + escapeHtml(String(Tm.last || '').slice(0, 16)) + '</td>'
                                 + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:center">' + (cov ? '✅' : '❌') + '</td>'
                                 + '</tr>';
@@ -894,9 +972,10 @@
                 });
                 html += '</tbody></table></div>';
                 html += '<div style="font-size:0.7rem;color:#94a3b8;margin-top:8px">口径：覆盖 = 该单元在本年度有至少 1 条检查记录；分母为 ' + baseYear + ' 年台账出现过的机构。'
-                    + '一条记录同时检查多个班组时（如「洛门钢轨修理工区,武山维修工区」），该记录会**分别计入各自班组**，各记 1 条；'
+                    + '一条记录同时检查多个班组时（如「洛门钢轨修理工区,武山维修工区」），该记录会<strong>分别计入各自班组</strong>，各记 1 条；'
                     + '车间 / 单位的「共 N 条」按记录去重计数，不随并列班组数翻倍。'
-                    + '二级机构按名称归类（含"车间"→车间，含"科"或"中心/室/部"→科室），仅影响归类展示，不影响覆盖计算。</div>';
+                    + '二级机构按名称归类（含"车间"→车间，含"科"或"中心/室/部"→科室），仅影响归类展示，不影响覆盖计算。'
+                    + '<span style="color:#2563eb">蓝色检查条数可点击，查看该机构本年度的具体问题清单。</span></div>';
                 html += '</div>';
                 container.innerHTML = html;
             };

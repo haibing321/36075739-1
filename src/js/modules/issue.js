@@ -324,7 +324,8 @@
                 });
             }
             window.issueRenderBreakdown = function(dim) {
-                var container = document.getElementById('issue-breakdownContent');
+                // 分组图表是「📊 数据统计分析」视图内部的二级内容，容器与一级视图分开
+                var container = document.getElementById('issue-grpContent');
                 if (!container) return;
                 var entries = issueComputeBreakdown(dim);
                 var title = dim === 'trade' ? '🛠 按专业统计' : '🏢 按单位统计';
@@ -753,7 +754,8 @@
                 el.id = 'issue-covDetailModal';
                 el.className = 'modal';
                 el.innerHTML = '<div class="modal-content wide" style="max-width:840px">'
-                    + '<div class="modal-header"><div class="modal-title" id="issue-covDetailTitle">检查明细</div>'
+                    // 标题内联白字：`.modal-title` 默认 color:var(--primary)，蓝字压在蓝紫渐变头部上几乎看不见
+                    + '<div class="modal-header"><div class="modal-title" id="issue-covDetailTitle" style="color:#fff">检查明细</div>'
                     + '<button class="modal-close" onclick="closeModal(\'issue-covDetailModal\')" title="关闭">×</button></div>'
                     + '<div class="modal-body" id="issue-covDetailBody" style="padding:16px 20px;background:#f8fafc"></div>'
                     + '<div class="modal-footer"><button class="btn btn-secondary" onclick="closeModal(\'issue-covDetailModal\')">关闭</button></div>'
@@ -853,7 +855,7 @@
             window.issueRenderCoverage = function () {
                 var container = document.getElementById('issue-breakdownContent');
                 if (!container) return;
-                issueSetActiveDimBtn('coverage');
+                if (window.issueSetActiveStatTab) window.issueSetActiveStatTab('coverage');
                 _covHits = {};   // 明细缓存随本次渲染重建，保证 key 与 DOM 一致
 
                 var cy = new Date().getFullYear();
@@ -980,13 +982,91 @@
                 container.innerHTML = html;
             };
 
+            // ══════════════════════════════════════════════════════════════════════
+            // 【2026-12-05 用户口径】统计面板改为**三个并列视图**，点谁显示谁（互斥，不再同屏堆叠）：
+            //   📊 数据统计分析   —— 指标卡 / 性质分布 / 类别排行 / 分组统计（按专业·按单位，保留为二级）
+            //   🏢 覆盖统计       —— 单位·科室车间·班组三级覆盖（原「覆盖情况」，按用户口径改名）
+            //   📅 月度风险覆盖统计 —— 风险清单按月应检 / 已检 / 发现问题（risk-coverage.js）
+            //   三者共用一个渲染容器 #issue-breakdownContent，一次只渲染一个；
+            //   顶部按钮是**一级 tab**（class .issue-stat-tab），面板里的按专业/按单位仍是二级按钮。
+            var _statView = 'main';   // 记住当前视图，反复开关面板时不跳回默认
+
+            function issueSetActiveStatTab(view) {
+                _statView = view || 'main';
+                document.querySelectorAll('.issue-stat-tab').forEach(function (b) {
+                    var on = b.getAttribute('data-view') === _statView;
+                    b.style.background = on ? 'var(--primary)' : '#fff';
+                    b.style.color = on ? '#fff' : '#475569';
+                    b.style.borderColor = on ? 'var(--primary)' : '#e2e8f0';
+                    b.style.boxShadow = on ? '0 2px 8px rgba(37,99,235,.25)' : 'none';
+                });
+            }
+            window.issueSetActiveStatTab = issueSetActiveStatTab;
+
+            window.issueShowStatView = function (view) {
+                var box = document.getElementById('issue-breakdownContent');
+                if (!box) return;
+                issueSetActiveStatTab(view);
+                if (view === 'coverage') { window.issueRenderCoverage(); return; }
+                if (view === 'riskcov') {
+                    if (window.riskCoverageRender) { window.riskCoverageRender(); return; }
+                    box.innerHTML = '<div style="padding:24px;text-align:center;color:#94a3b8">月度风险覆盖模块未加载，请刷新后重试</div>';
+                    return;
+                }
+                window.issueRenderStatsMain();
+            };
+
             window.issueShowStats = function() {
                 var panel = document.getElementById('issue-statsPanel');
                 var content = document.getElementById('issue-statsContent');
                 if (!panel || !content) return;
                 if (panel.style.display === 'block') { panel.style.display = 'none'; return; }
+                // 【2026-12-05 窄屏修复】index.html 给 #issue-statsContent 写了 display:flex;flex-wrap:wrap
+                //   （旧版是统计卡片横排用）。现在容器里只剩「一级 tab 栏 + 视图容器」两个子项，
+                //   而视图容器作为 flex item 的 min-width 是 auto，内部明细表 min-width:900px 会把它
+                //   顶到 900+，于是在窄屏上整块横向溢出、右侧按钮看不见（面板 scrollWidth 948 / client 345）。
+                //   这里改为块级布局，并给视图容器 min-width:0，让内部的 overflow:auto 生效。
+                content.style.display = 'block';
+                var tabBtn = function (view, label) {
+                    return '<button class="issue-stat-tab" data-view="' + view + '" onclick="issueShowStatView(\'' + view + '\')" '
+                        + 'style="background:#fff;border:1px solid #e2e8f0;color:#475569;border-radius:8px;padding:7px 16px;font-size:0.8rem;cursor:pointer;font-weight:600">' + label + '</button>';
+                };
+                var html = '<style>'
+                    + '#issue-statsContent{min-width:0}'
+                    + '#issue-statsContent #issue-breakdownContent{min-width:0;max-width:100%}'
+                    + '#issue-statsContent .issue-stat-tabs{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}'
+                    + '#issue-statsContent .issue-stat-tab{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}'
+                    + '#issue-statsContent .stats-bar-fill{transition:width 0.7s cubic-bezier(0.4,0,0.2,1)}'
+                    + '#issue-statsContent .stats-card{transition:all 0.2s ease}'
+                    + '#issue-statsContent .stats-card:hover{transform:translateY(-2px);box-shadow:0 4px 12px rgba(0,0,0,.1)}'
+                    // 窄屏（≤640）：三个 tab 均分两行，最后一个独占一行，不再因为字宽被挤出边界
+                    + '@media (max-width:640px){'
+                    + '#issue-statsContent .issue-stat-tabs{gap:6px;margin-bottom:10px}'
+                    + '#issue-statsContent .issue-stat-tab{flex:1 1 calc(50% - 3px);min-width:0;padding:7px 8px!important;font-size:0.75rem!important;text-align:center}'
+                    + '#issue-statsContent .issue-stat-tab:last-child{flex:1 1 100%}'
+                    + '}'
+                    + '</style>';
+                html += '<div class="issue-stat-tabs">'
+                    + tabBtn('main', '📊 数据统计分析')
+                    + tabBtn('coverage', '🏢 覆盖统计')
+                    + tabBtn('riskcov', '📅 月度风险覆盖统计')
+                    + '</div>'
+                    + '<div id="issue-breakdownContent"></div>';
+                content.innerHTML = html;
+                panel.style.display = 'block';
+                window.issueShowStatView(_statView || 'main');
+                panel.scrollIntoView({ behavior: 'smooth' });
+            };
+
+            // 「数据统计分析」视图（原统计面板主体，逻辑原样保留，只是改为按需渲染）
+            window.issueRenderStatsMain = function (dim) {
+                var box = document.getElementById('issue-breakdownContent');
+                if (!box) return;
                 var data = dataCache;
-                if (!data.length) { alert('暂无数据'); return; }
+                if (!data.length) {
+                    box.innerHTML = '<div style="padding:28px;text-align:center;color:#94a3b8;font-size:0.8rem;background:#fff;border:1px solid #e2e8f0;border-radius:12px">暂无检查信息数据，导入后这里会显示统计结果</div>';
+                    return;
+                }
                 var nats = {}; data.forEach(function(d) { var v = getXingzhi(d) || '空白'; nats[v] = (nats[v]||0)+1; });
                 var cats = {}; data.forEach(function(d) { var v = d.category || '待分类'; cats[v] = (cats[v]||0)+1; });
                 // 按一级单位统计（取 ~ 前的第一段，如一库多层级名称只取顶层单位）
@@ -995,7 +1075,7 @@
                 var times = data.map(function(d){return d.datetime||''}).filter(Boolean).sort();
                 var timeRange = times.length ? times[0].slice(0,10) + ' ~ ' + times[times.length-1].slice(0,10) : '无数据';
                 var aCount = nats['A类'] || 0, redlineCount = nats['红线'] || 0, unitCount = Object.keys(units).length;
-                var html = '<style>#issue-statsContent .stats-bar-fill{transition:width 0.7s cubic-bezier(0.4,0,0.2,1)}#issue-statsContent .stats-card{transition:all 0.2s ease}#issue-statsContent .stats-card:hover{transform:translateY(-2px);box-shadow:0 4px 12px rgba(0,0,0,.1)}</style>';
+                var html = '';
                 html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px">';
                 [{l:'总检查记录',v:data.length,u:'条',c:'#2563eb',b1:'#eff6ff',b2:'#dbeafe'},{l:'A类严重问题',v:aCount,u:'条('+Math.round(aCount/Math.max(data.length,1)*100)+'%)',c:'#dc2626',b1:'#fef2f2',b2:'#fee2e2'},{l:'安全红线',v:redlineCount,u:'条('+Math.round(redlineCount/Math.max(data.length,1)*100)+'%)',c:'#7c3aed',b1:'#f5f3ff',b2:'#ede9fe'},{l:'涉及单位',v:unitCount,u:'个',c:'#059669',b1:'#ecfdf5',b2:'#d1fae5'}].forEach(function(x){html+='<div class="stats-card" style="background:linear-gradient(135deg,'+x.b1+','+x.b2+');border-radius:12px;padding:16px;border:1px solid '+x.b2+'"><div style="font-size:0.73rem;color:'+x.c+';font-weight:600;margin-bottom:6px">'+x.l+'</div><div style="font-size:1.8rem;font-weight:700;color:'+x.c+'">'+x.v+'</div><div style="font-size:0.7rem;color:#64748b">'+x.u+'</div></div>';});
                 html += '</div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-bottom:16px">';
@@ -1010,21 +1090,17 @@
                 var cg=[['#8b5cf6','#a78bfa'],['#6366f1','#818cf8'],['#3b82f6','#60a5fa'],['#06b6d4','#22d3ee'],['#10b981','#34d399'],['#f59e0b','#fbbf24'],['#ef4444','#f87171'],['#ec4899','#f472b6']];
                 sc.forEach(function(e,i){var n=e[0],v=e[1],p=Math.round(v/Math.max(data.length,1)*100),w=Math.max(2,Math.round(v/mc*100)),g=cg[i]||['#64748b','#94a3b8'];html+='<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;margin-bottom:3px;font-size:0.75rem"><span style="font-weight:600;color:#334155">'+escapeHtml(n)+'</span><span style="color:#64748b">'+v+'('+p+'%)</span></div><div style="background:#f1f5f9;border-radius:6px;height:18px;overflow:hidden"><div class="stats-bar-fill" style="width:0;height:100%;background:linear-gradient(90deg,'+g[0]+','+g[1]+');border-radius:6px" data-w="'+w+'%"></div></div></div>';});
                 html += '</div></div>';
-                // ===== 分组统计：可按 专业 / 部专业 / 单位 切换 =====
+                // ===== 二级分组：按专业 / 按单位（覆盖统计与风险覆盖已提升为一级 tab）=====
                 html += '<div style="width:100%;margin-top:8px;">';
                 html += '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center;"><span style="font-weight:700;font-size:0.85rem;color:#1e293b;margin-right:4px;">📈 分组统计：</span>'
                       + '<button class="issue-dim-btn" data-dim="trade" onclick="issueRenderBreakdown(\'trade\')" style="background:var(--primary);border:1px solid var(--primary);color:#fff;border-radius:8px;padding:6px 14px;font-size:0.8rem;cursor:pointer;">按专业</button>'
                       + '<button class="issue-dim-btn" data-dim="unit" onclick="issueRenderBreakdown(\'unit\')" style="background:#f8fafc;border:1px solid #e2e8f0;color:#475569;border-radius:8px;padding:6px 14px;font-size:0.8rem;cursor:pointer;">按单位（一级）</button>'
-                      // 【2026-12-01】各单位覆盖情况：按自然年统计科室 / 车间 / 班组的检查覆盖面，
-                      //   分母取上一年度台账里的机构名称（每年 1 月做上一年度统计）。
-                      + '<button class="issue-dim-btn" data-dim="coverage" onclick="issueRenderCoverage()" style="background:#f8fafc;border:1px solid #e2e8f0;color:#475569;border-radius:8px;padding:6px 14px;font-size:0.8rem;cursor:pointer;">🏢 覆盖情况</button>'
                       + '</div>';
-                html += '<div id="issue-breakdownContent"></div>';
+                html += '<div id="issue-grpContent"></div>';   // 二级图表容器（避免覆盖一级视图）
                 html += '</div>';
-                content.innerHTML = html; panel.style.display = 'block';
-                issueRenderBreakdown('trade');
-                setTimeout(function(){content.querySelectorAll('.stats-bar-fill').forEach(function(b,i){ if (b.closest('#issue-breakdownContent')) return; var w=b.getAttribute('data-w');if(w)setTimeout(function(){b.style.width=w},i*30);});},80);
-                panel.scrollIntoView({ behavior: 'smooth' });
+                box.innerHTML = html;
+                issueRenderBreakdown(dim || 'trade');
+                setTimeout(function(){ box.querySelectorAll('.stats-bar-fill').forEach(function(b,i){ if (b.closest('#issue-grpContent')) return; var w=b.getAttribute('data-w');if(w)setTimeout(function(){b.style.width=w},i*30);}); }, 80);
             };
             window.issueAddKeyword = function() {
                 if (keywordNum >= MAX_KEYWORDS) return;

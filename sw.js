@@ -11,7 +11,7 @@
 
 var CACHE_PREFIX = 'aj-v';
 // 使用时间戳作为缓存版本，每次部署自动更新，确保用户获取最新资源
-var CACHE_VERSION = '20261203085108';
+var CACHE_VERSION = '20261205192803';
 var CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
 // ========== SW 直出文件下载（./__dl/<token> + DL_STORE）==========
@@ -88,6 +88,10 @@ var PRECACHE_URLS = [
   './src/js/modules/perfMonitor.js',
   './src/js/modules/pinyin.js',
   './src/js/modules/issue.js',
+  // 月度风险检查覆盖（2026-12-03）：首次离线安装时若 index.html 解析失败会退回本静态清单，
+  //   所以新模块除了靠 extractLocalRefs 自动解析，这里也显式列一行，避免离线空洞。
+  './src/js/modules/risk-coverage.js',
+  './src/js/modules/risk-ai-match.js',
   './src/js/modules/rule.js',
   './src/js/modules/diary.js',
   './src/js/modules/memo.js',

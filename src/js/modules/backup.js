@@ -317,6 +317,11 @@
             // 读取失败时【不要】写入空数组：恢复端以「模块存在」为清空依据，
             // 一次读取异常就会产出「空备份」，用户恢复后真实数据被清空。
             try { backup.modules.issues = await readIndexedDB('RailwayIssueDB_v2', 'issues', 2); } catch(e) { errors.push('检查信息: '+e.message); }
+            // 【2026-12-03】月度风险检查覆盖（风险清单 / 月度记录 / 问题整改状态）——
+            //   独立库里存，不随检查信息走，漏了换机后"覆盖统计还在、风险清单没了"。
+            try { backup.modules.riskItems = await readIndexedDB('RailwayRiskCovDB_v1', 'risk_items', 1); } catch(e) { errors.push('风险清单: '+e.message); }
+            try { backup.modules.riskChecks = await readIndexedDB('RailwayRiskCovDB_v1', 'risk_checks', 1); } catch(e) { errors.push('风险月度检查: '+e.message); }
+            try { backup.modules.riskIssueStates = await readIndexedDB('RailwayRiskCovDB_v1', 'issue_states', 1); } catch(e) { errors.push('风险问题状态: '+e.message); }
             window.showProgress(15, '正在收集规章制度…');
             try { backup.modules.rules = await readIndexedDB('RailwayRuleDB', 'ruleCollection', 3); } catch(e) { errors.push('规章制度: '+e.message); }
             window.showProgress(18, '正在收集规章图片…');
@@ -704,6 +709,13 @@
                 } else {
                     console.warn('备份中无检查信息数据，已跳过（保留现有数据）');
                 }
+                // 【2026-12-03】月度风险检查覆盖：同上一段语义 —— 备份里有这个键才写，
+                //   没有就跳过（老备份文件本来就没有这三项，不能反手把现有风险清单清空）。
+                _setRestoreProgress(18, '正在恢复风险清单…');
+                if (Array.isArray(bm.riskItems)) await writeIndexedDB('RailwayRiskCovDB_v1', 'risk_items', 1, bm.riskItems);
+                if (Array.isArray(bm.riskChecks)) await writeIndexedDB('RailwayRiskCovDB_v1', 'risk_checks', 1, bm.riskChecks);
+                if (Array.isArray(bm.riskIssueStates)) await writeIndexedDB('RailwayRiskCovDB_v1', 'issue_states', 1, bm.riskIssueStates);
+                try { if (window.RiskCoverage && window.RiskCoverage.reload) window.RiskCoverage.reload(); } catch(e) {}
                 _setRestoreProgress(25, '正在恢复规章制度…');
                 if (bm.rules && Array.isArray(bm.rules) && bm.rules.length) {
                     // 兼容备份格式：规章数据可能是 {id:1, data:[...]} 或直接的数组
@@ -952,7 +964,7 @@ window.clearAllGlobalData = function() {
     lsKeys.forEach(function(k) { try { localStorage.removeItem(k); } catch(e) {} });
     window.showProgress(30, '正在清空 IndexedDB 数据…');
     // 清空 IndexedDB
-    var dbNames = ['RailwayIssueDB_v2', 'RailwayRuleDB', 'DiaryMediaDB', 'railway_writer_db', 'RailwayMemoDB', 'RailwayPhoneDB', 'HandbookDB'];
+    var dbNames = ['RailwayIssueDB_v2', 'RailwayRiskCovDB_v1', 'RailwayRuleDB', 'DiaryMediaDB', 'railway_writer_db', 'RailwayMemoDB', 'RailwayPhoneDB', 'HandbookDB'];
     Promise.all(dbNames.map(function(name) {
         return new Promise(function(res) {
             try {

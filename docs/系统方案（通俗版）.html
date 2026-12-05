@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>铁路安监智能辅助系统 · 系统方案</title>
+<style>
+  :root{
+    --navy:#0d2244; --navy2:#14315f; --gold:#c8a45c; --gold-soft:#f3ead7;
+    --ink:#1f2937; --sub:#4b5563; --muted:#6b7280; --line:#dbe3ee;
+    --bg:#f6f8fc; --card:#ffffff; --blue:#2563eb; --blue-soft:#eff6ff;
+    --green:#0f7b64; --green-soft:#e8f6f1; --red:#b3352c; --red-soft:#fdf0ee;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:"Microsoft YaHei","PingFang SC","Hiragino Sans GB",sans-serif;
+    font-size:15px;line-height:1.85;}
+  .page{max-width:1000px;margin:0 auto;padding:0 26px 70px;}
+
+  /* 封面 */
+  .cover{background:linear-gradient(135deg,var(--navy),var(--navy2));color:#fff;
+    margin:0 -26px;padding:64px 52px 52px;position:relative;overflow:hidden;}
+  .cover:after{content:"";position:absolute;right:-70px;top:-70px;width:280px;height:280px;
+    border:1px solid rgba(200,164,92,.35);border-radius:50%;}
+  .cover .tag{display:inline-block;border:1px solid var(--gold);color:var(--gold);
+    padding:3px 12px;border-radius:20px;font-size:12px;letter-spacing:2px;}
+  .cover h1{font-size:34px;margin:20px 0 8px;line-height:1.35;font-weight:700;letter-spacing:1px;}
+  .cover .sub{font-size:17px;color:#c9d8ef;margin:0 0 26px;}
+  .cover .meta{display:flex;flex-wrap:wrap;gap:26px;font-size:13px;color:#9fb6d8;
+    border-top:1px solid rgba(255,255,255,.16);padding-top:18px;}
+  .cover .meta b{color:#fff;font-weight:600;}
+
+  /* 通用区块 */
+  section{background:var(--card);border:1px solid var(--line);border-radius:14px;
+    padding:30px 34px;margin-top:24px;box-shadow:0 2px 10px rgba(13,34,68,.04);}
+  h2{font-size:22px;color:var(--navy);margin:0 0 20px;padding-left:14px;
+    border-left:5px solid var(--gold);line-height:1.4;}
+  h3{font-size:18px;color:var(--navy2);margin:30px 0 12px;line-height:1.5;}
+  h3:first-of-type{margin-top:8px;}
+  h4{font-size:15px;color:var(--blue);margin:20px 0 8px;}
+  p{margin:10px 0;color:var(--sub);}
+  strong{color:var(--ink);}
+  .lead{font-size:16px;color:var(--ink);background:var(--gold-soft);
+    border-left:4px solid var(--gold);padding:14px 18px;border-radius:0 10px 10px 0;margin:0 0 20px;}
+  .muted{color:var(--muted);font-size:13px;}
+
+  /* 表格 */
+  table{width:100%;border-collapse:collapse;margin:14px 0 18px;font-size:14px;}
+  th{background:var(--navy);color:#fff;text-align:left;padding:11px 13px;font-weight:600;}
+  td{padding:11px 13px;border-bottom:1px solid var(--line);vertical-align:top;color:var(--sub);}
+  tr:nth-child(even) td{background:#fafcff;}
+  td b{color:var(--ink);}
+
+  /* 卡片与提示 */
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin:16px 0;}
+  .box{border:1px solid var(--line);border-radius:12px;padding:16px 18px;background:#fff;}
+  .box .t{font-weight:700;color:var(--navy2);margin-bottom:6px;font-size:15px;}
+  .box .d{font-size:13.5px;color:var(--sub);line-height:1.75;}
+  .note{background:var(--blue-soft);border:1px solid #cfe0ff;border-radius:10px;
+    padding:12px 16px;margin:14px 0;font-size:13.5px;color:#1e40af;}
+  .note b{color:#173ea8;}
+  .result{background:var(--green-soft);border-left:4px solid var(--green);
+    border-radius:0 10px 10px 0;padding:12px 16px;margin:14px 0;font-size:14px;color:#145c4d;}
+  .result b{color:#0b5c4a;}
+  .steps{counter-reset:step;margin:14px 0;}
+  .steps .step{position:relative;padding:10px 0 10px 46px;border-bottom:1px dashed var(--line);}
+  .steps .step:before{counter-increment:step;content:counter(step);position:absolute;left:0;top:11px;
+    width:28px;height:28px;border-radius:50%;background:var(--navy);color:#fff;
+    text-align:center;line-height:28px;font-size:13px;font-weight:700;}
+  .steps .step b{display:block;color:var(--ink);}
+  .steps .step span{font-size:13.5px;color:var(--sub);}
+  .flow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:16px 0;font-size:13px;}
+  .flow .n{background:var(--blue-soft);border:1px solid #cfe0ff;color:#1e40af;
+    padding:7px 13px;border-radius:8px;font-weight:600;}
+  .flow .a{color:var(--gold);font-weight:700;}
+
+  /* 重点标记 */
+  .key{display:inline-block;background:var(--gold);color:#fff;font-size:11px;
+    padding:1px 8px;border-radius:10px;margin-left:8px;vertical-align:middle;letter-spacing:1px;}
+  ul,ol{padding-left:22px;margin:10px 0;color:var(--sub);}
+  li{margin:6px 0;}
+  .toc a{color:var(--blue);text-decoration:none;}
+  .toc a:hover{text-decoration:underline;}
+
+  @media print{
+    body{background:#fff;font-size:12pt;}
+    .page{max-width:none;padding:0;}
+    section{break-inside:avoid;box-shadow:none;border:1px solid #ccc;margin-top:14px;}
+    .cover{margin:0;padding:40px;}
+    h2{font-size:17pt;}
+    .no-print{display:none;}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<div class="cover">
+  <span class="tag">SYSTEM SOLUTION</span>
+  <h1>铁路安监智能辅助系统<br>系统方案</h1>
+  <p class="sub">把检查台账变成看得懂的账，把安全材料写得又快又准</p>
+  <div class="meta">
+    <span>依据版本：<b>v4.89</b></span>
+    <span>方案日期：<b>2026 年 12 月</b></span>
+    <span>使用对象：<b>铁路安全监察人员</b></span>
+    <span>形态：<b>免安装的手机 / 电脑应用</b></span>
+  </div>
+</div>
+
+<section>
+  <h2>写在前面</h2>
+  <p class="lead">这套系统做的事情，一句话就能说清：把安全监察人员平时要翻的本子、要对的台账、要写的材料，集中放到一个应用里；能离线用，数据留在自己电脑和手机上，遇到统计和写报告这类费时间的活，交给系统先做一遍，人来把关。</p>
+  <p>下面按四个方面介绍：第一，为什么要做；第二，它解决了哪些具体问题；第三，系统里都有哪些模块；第四，也是重点，逐个讲清每个模块能帮您做什么、做完能看到什么效果。其中「检查信息的三项统计」「风险研判」「智能写作」讲得最细。</p>
+  <p class="toc"><b>阅读导航：</b><a href="#s1">一、研发背景</a> · <a href="#s2">二、解决的问题</a> · <a href="#s3">三、系统总体</a> · <a href="#s4">四、各模块功能（重点）</a> · <a href="#s5">五、实施与使用</a> · <a href="#s6">六、效果总结</a></p>
+</section>
+
+<section id="s1">
+  <h2>一、研发背景：为什么要做这套系统</h2>
+
+  <p>安全监察是铁路安全管理中很重要的一环。监察人员每天面对的，不是某一件事，而是一大堆分散的材料：手上有一本检查手册，要照着它判断现场问题算不算违规；电脑里存着检查信息台账，记着什么时候、在哪个单位、发现了什么问题；还有厚厚的规章制度、事故通报、会议纪要，以及各种要交上去的报告。</p>
+
+  <p>东西都在，难的是用起来。现场检查完回到办公室，想知道「今年到底查了多少、哪些单位一次都没查过」，得把台账一条条翻出来数；想知道「风险清单上列的那条风险，这个月该查几次、查没查、查出的问题整改了没有」，得在几张表之间来回对；到了月底要写监察报告，又得先把台账统计一遍，再套上格式凑成文。这些活不复杂，但很费时间，而且人一多、记录一长，很容易数错、漏掉。</p>
+
+  <p>还有一个现实困难：铁路现场的网络条件并不总是好的。沿线、隧道、车站某些区域信号弱，甚至没网。如果应用必须联网才能打开，现场就用不上。同时，检查记录、问题分析这些数据比较敏感，放在哪里、谁能看到，都必须能自己说了算。</p>
+
+  <p>正是因为这些原因，我们做了这套系统。它的出发点不是替代人的判断，而是把那些重复的、机械的、容易出错的事情先做完：台账自动统计、覆盖情况一眼看清、报告先起个草稿、风险先做个梳理。最终结论仍然由监察人员确认，但人不再从零开始。</p>
+
+  <div class="result"><b>一句话概括背景：</b>材料分散、统计靠手数、覆盖说不清、报告靠熬夜写、现场网络不稳、数据不想外流——这六件事，就是这套系统要解决的。</div>
+</section>
+
+<section id="s2">
+  <h2>二、这套系统解决了哪些实际问题</h2>
+  <p>下面这张表，左边是过去的做法，右边是系统提供的做法。对照着看，最容易理解它的价值。</p>
+  <table>
+    <thead><tr><th style="width:23%">工作场景</th><th style="width:38%">过去的做法</th><th>现在的做法</th></tr></thead>
+    <tbody>
+      <tr><td><b>查条款、对规章</b></td><td>翻纸质手册或多个电子文档，凭印象找，容易漏。</td><td>检查手册、规章制度放在一个入口，输入问题就能查到相关条款和案例。</td></tr>
+      <tr><td><b>看清检查台账</b></td><td>人工数条数、手动分类，费时间且口径容易不一致。</td><td>点一下「统计」，总数、问题性质、问题类别、按专业和单位的分布，立刻就算好了。</td></tr>
+      <tr><td><b>掌握检查覆盖</b></td><td>哪些单位、车间、班组查过、哪些没查，靠记忆和口头问。</td><td>「覆盖统计」按单位、车间科室、班组三级列出，已覆盖、未覆盖一目了然，还能点开看具体检查了什么。</td></tr>
+      <tr><td><b>风险清单对账</b></td><td>每条风险这个月该查几次、查没查、问题整改没，靠表格人工对。</td><td>「月度风险覆盖统计」按月把应检、已检、发现问题、整改状态摆在一张表里。</td></tr>
+      <tr><td><b>写监察报告</b></td><td>先翻台账统计，再找模板，逐段手写，一份报告大半天。</td><td>选模板、选资料、写一句需求，系统先成稿，人再修改确认，可导出 Word。</td></tr>
+      <tr><td><b>研判风险趋势</b></td><td>凭经验判断，缺数据支撑，说不清依据。</td><td>选好时间和单位，系统汇总本地记录让 AI 分析，结论注明依据，不编数字。</td></tr>
+      <tr><td><b>现场与网络</b></td><td>没网就打不开、查不了；数据放云端心里没底。</td><td>免安装、可离线打开浏览查询；数据全部保存在本机，可一键备份恢复。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s3">
+  <h2>三、系统总体介绍</h2>
+  <p class="lead">整套系统是一个不需要安装的应用，手机、电脑、平板都能打开。打开之后，主要就是「业务模块」和「智能助手」两大部分：业务模块管数据和台账，智能助手管分析和写材料，两者用同一份数据，不会出现两套账。</p>
+
+  <h3>3.1 六个业务模块</h3>
+  <div class="grid">
+    <div class="box"><div class="t">检查手册</div><div class="d">现场检查的依据清单，按专业分类，遇到问题可以随时查。</div></div>
+    <div class="box"><div class="t">检查信息</div><div class="d">记录每一次检查发现了什么问题，是整套系统的数据底座，统计和 AI 分析都用它。</div></div>
+    <div class="box"><div class="t">规章制度</div><div class="d">存放各类规章文件，可检索条款，也可导入 PDF、Word、OFD 等格式。</div></div>
+    <div class="box"><div class="t">工作日志</div><div class="d">记录日常工作过程与待办，方便回顾和交接。</div></div>
+    <div class="box"><div class="t">应急电话</div><div class="d">常用应急联络方式集中存放，需要时能快速找到。</div></div>
+    <div class="box"><div class="t">资料中心</div><div class="d">报告、模板、导入的参考资料统一归档，写材料时从这里直接挑。</div></div>
+  </div>
+
+  <h3>3.2 五项智能能力</h3>
+  <p>智能助手下有五个入口，共用一个模型配置，切换模型时全都跟着变。其中「风险研判」和「智能写作」是本次重点，后面单独展开。</p>
+  <table>
+    <thead><tr><th style="width:18%">能力</th><th style="width:40%">它做什么</th><th>什么时候用</th></tr></thead>
+    <tbody>
+      <tr><td><b>智能对话</b></td><td>像聊天一样提问，可指定专业角色、关联本地资料、按需联网。</td><td>平时查问题、问办法、要个思路。</td></tr>
+      <tr><td><b>智能对规</b></td><td>把现场问题和规章条款对上，给出结论并指出依据。</td><td>判断问题违反了哪一条规定。</td></tr>
+      <tr><td><b>智能写作</b><span class="key">重点</span></td><td>按模板和资料生成各类监察报告、通知书，可编辑、导出、归档。</td><td>写月报、专项检查报告、整改通知书。</td></tr>
+      <tr><td><b>智能体</b></td><td>给一个任务，它自己分步查数据、调工具、形成结论并复盘。</td><td>需要跨多个数据源做综合调查时。</td></tr>
+      <tr><td><b>风险研判</b><span class="key">重点</span></td><td>汇总本地检查记录和规章，分析风险趋势，给出预警和整改措施。</td><td>阶段性风险分析、重点时段预警。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note"><b>关于模型的说明：</b>AI 功能需要配置一个大模型接口才能使用，支持 DeepSeek、通义、智谱以及兼容接口，在系统设置里填一次即可，所有模块共用。不配置也完全不影响查手册、看台账、做统计这些本地功能。</div>
+</section>
+
+<section id="s4">
+  <h2>四、各模块功能介绍 <span class="key">本次重点</span></h2>
+  <p class="lead">这一章是方案的核心。每个功能都按「解决什么问题—怎么用—能看到什么—带来什么效果」来讲，尽量说人话、少用术语。</p>
+
+  <h3>4.1 检查信息：把检查台账变成看得懂的账</h3>
+  <p>检查信息模块保存着每一次检查的记录：什么时候、在哪个单位、发现了什么问题、问题属于什么性质。它是整个系统的数据底座——后面要讲的覆盖统计、风险覆盖、风险研判、智能写作，用的都是这一份记录。所以这里的数据只要维护一次，其它地方立刻就能看到，不用重复录入。</p>
+
+  <p>在检查信息页面点「统计」，会看到并排的三个页签，点哪个看哪个，互不干扰：</p>
+  <div class="flow">
+    <span class="n">📊 数据统计分析</span><span class="a">｜</span>
+    <span class="n">🏢 覆盖统计</span><span class="a">｜</span>
+    <span class="n">📅 月度风险覆盖统计</span>
+  </div>
+
+  <h4>4.1.1 数据统计分析：先看清楚「查了多少、都是些什么问题」</h4>
+  <p><b>解决什么问题。</b>过去想知道台账里有多少条记录、严重问题占多少、问题集中在哪几类，只能一条条数。这一页把最常用的几个数字直接算好摆在最上面，不用自己动手。</p>
+  <p><b>能看到什么。</b>最上面是四张数字卡片：总检查记录、A 类严重问题、安全红线、涉及的单位数，严重问题和红线还同时给出占比。下面是两块图：一块叫「性质分布」，按 A 类、B 类、C 类、红线分别列出条数和比例；一块叫「类别排行」，把问题类别按数量从多到少排出来，一眼就能看出问题最集中在哪几类。再往下是「分组统计」，可以按专业看，也可以按一级单位看，每个分组有多少条一目了然。</p>
+  <div class="result"><b>带来的效果：</b>不用翻台账、不用做表格，几秒钟就能说清「这个阶段查了多少、严重问题多不多、问题主要出在哪几类、哪个专业最集中」。给领导汇报或者安排下一步重点时，这些数字可以直接拿来用。</div>
+
+  <h4>4.1.2 覆盖统计：看清「谁查过、谁还没查」</h4>
+  <p><b>解决什么问题。</b>检查工作讲究覆盖面。哪些单位今年查过、哪些车间一次没去、哪些班组还没覆盖到，过去很难说准。这一页专门回答这个问题，而且是按「单位—车间科室—班组」三级来看。</p>
+  <p><b>统计规则（用大白话说）。</b>把「查过」定义为：这个机构在今年至少有 1 条检查记录。「应该查的名单」取上一年度台账里出现过的机构——用去年的名单当底册，是因为机构名称每年可能调整，用固定一年的名单做基准，口径才稳定；如果是第一年使用、没有去年数据，系统就先用今年自己的名单，并在界面上明确提示。</p>
+  <p><b>能看到什么。</b>页面上方是三条进度条：单位覆盖、科室车间覆盖、班组覆盖，每条都写明「覆盖了多少个、应覆盖多少个」和百分比，旁边还会显示未覆盖的还有几个。下面是一张明细表，一级单位下面展开车间科室和班组，逐个标出「已覆盖」还是「未覆盖」、检查了多少条、最近一次检查是什么时候。特别实用的一点是：<b>检查条数可以点开</b>，点一下就弹出该机构今年的检查记录清单，按时间倒序排列，包含日期、性质、类别和问题内容，能直接看到「到底查了什么」。</p>
+  <p><b>两个容易误会的地方，系统也替您处理了：</b>一条记录如果同时写了两个班组，会分别给这两个班组各记 1 条，但车间和单位的合计数只算 1 条，不会翻倍；像「检修二工区」和「信号二工区」实际是同一个班组这样的写法差异，系统会自动归并，避免把分母算大、把覆盖率压低。这些规则都写在界面上，不会让人看着数字猜口径。</p>
+  <p>看完还能点「一键导出」，把当前年度、当前单位范围的覆盖情况导成 Excel，包含汇总和明细，方便留档或上报。</p>
+  <div class="result"><b>带来的效果：</b>从「大概都查过了吧」变成「哪个单位、哪个车间、哪个班组没查，一清二楚」。年度收尾时，哪些地方需要补查可以直接列出来，检查计划的安排有了明确依据。想核实某个数字，点开就能看到原始记录，不是一句空口统计。</div>
+
+  <h4>4.1.3 月度风险覆盖统计：把风险清单按月对上账</h4>
+  <p><b>解决什么问题。</b>风险清单上列着一条条风险，每条都写着检查重点。真正难管的是过程：这条风险本月该查几次？实际查了几次？查出来的问题记在哪、整改到哪一步了？过去靠人工在几张表之间对，费劲还容易对不上。这一页就是把这件事变成一张按月自动生成的对账单。</p>
+  <p><b>数据从哪来。</b>这里有个设计上的关键：它<b>不复制</b>检查记录，而是直接读检查信息台账，只保存记录的编号引用。两个统计页看到的是同一批检查记录——您在检查信息里新增、导入或者修改一条记录，这里立刻同步，不会出现「两边数据打架」的情况。整改状态是单独维护的，不会改动原台账。</p>
+  <p><b>怎么用。</b>先导入或新建风险清单，表头按常见《风险清单》来认：序号、风险类别、风险名称、检查重点内容、等级、专业、检查人、发现问题，列顺序随意、缺列也没关系，导入时按「风险类别 + 风险名称」去重。然后选月份，逐条风险点「录入」，填上应检查几次、已检查几次，再把查出的问题勾上，保存即可。</p>
+  <p><b>聪明的地方在于自动配对。</b>录问题时，系统会按「同一个月 + 专业对得上 + 检查重点关键词命中」自动从台账里找出候选问题，匹配强的默认勾上，您可以逐条取消。如果配置了模型，还可以点「AI 智能匹配」：模型能看懂规则看不出来的同义说法，比如风险写的是「信号设备异常」，台账写的是「分路不良」，关键词对不上，AI 能配上来。匹配结果会显示是谁配的、分析了多少条、命中多少条，还能点开看每一对的理由，方便您判断可信度。</p>
+  <p><b>能看到什么。</b>顶部是三个汇总数：应检查合计、已检查合计、覆盖率，并写明多少条风险达标。表格里的列是：检查月份、风险类别、风险名称、检查对象或范围、应检查、已检查、覆盖率、发现问题、问题状态、操作。风险按等级排，重大风险在前；覆盖率低的排前面，没查的先看到。问题状态分为未检查、已检查未发现、发现问题上账、整改中、已销号，整改过程可以一路跟到销号。「发现问题」的数字可以点开，看到的是检查信息台账里的原始记录。</p>
+  <p>覆盖率的计算口径是「已检查次数 ÷ 应检查次数」，按每条风险逐条算再汇总，超过 100% 按 100% 显示但明细保留真实次数。表格支持按当前筛选一键导出 Excel。</p>
+  <div class="result"><b>带来的效果：</b>风险管控从「清单贴在墙上」变成「每月有账可查」。哪条风险该查没查、查了但没发现问题、发现了问题还没销号，全部在一张表里；配合 AI 配对，原来要翻台账半天的问题归集，现在几分钟就能完成，而且每一条都能点回原始记录核对。</div>
+
+  <h3>4.2 风险研判：提前发现风险，把话说到有依据 <span class="key">重点</span></h3>
+  <p><b>解决什么问题。</b>阶段性安全工作需要判断：接下来哪类风险值得重点关注？某个单位、某个时段有没有苗头？过去这类判断主要靠经验，说「风险上升」容易，但拿不出数据支撑，也不知道该先抓哪一件。风险研判就是把本地真实数据汇总起来，让模型帮着梳理，同时严格要求每一句结论都讲得出依据。</p>
+
+  <p><b>怎么用（四步）。</b></p>
+  <div class="steps">
+    <div class="step"><b>定范围</b><span>选起止日期，填责任单位（比如某个电务段），不填就是全部。</span></div>
+    <div class="step"><b>说重点</b><span>在「研判重点」里写关心的事，比如施工安全、季节性风险、人员违章。系统提示：填了重点或选了范围才会研判，空条件不会再硬跑。</span></div>
+    <div class="step"><b>选资料和时段</b><span>页面上会列出本次可用的数据源，每条后面显示命中多少条，勾哪些用哪些，不再是个黑箱。「重点时段因子」会自动匹配研判期内的春运、暑运、汛期、节假日、防寒期等，并在旁边写明它们的影响。</span></div>
+    <div class="step"><b>点「开始研判」</b><span>选输出格式：完整报告、简要摘要，或者只要整改措施。运行中按钮变成「停止研判」，随时可以中止。</span></div>
+  </div>
+
+  <p><b>它怎么做。</b>系统先把选定范围内的检查信息做真实汇总，再带上相关规章条款和事故案例，连同重点时段因子一起交给模型，要求按「人、机、环、管」几个方面和「高、中、低」分级来梳理，最后给出可执行的预警和整改措施。</p>
+
+  <div class="note"><b>特别要说明的一点：它不允许编。</b>系统给模型下了硬约束——统计数字只能来自本地检查信息的真实汇总；风险和事故案例可以引用名称和出处，但不能虚构；风险等级必须写明判定依据，不能只给个等级；趋势结论要说清时间范围和样本量，数据不足就明确写「不足以判断趋势」，不许用「总体平稳」这种空话收尾。这样出来的报告，才敢拿去开会用。</div>
+
+  <p><b>能看到什么、之后能做什么。</b>研判结果直接显示在下方，可以按需要选完整报告、摘要或措施清单。生成后报告会自动存到资料中心，标题带上重点和单位，比如「风险研判报告（施工安全·甲站）2026-12-05」，方便以后查找。看完觉得哪里要补充，可以继续追问，系统会在同一份报告上更新，不会越堆越多；也可以一键重新生成，或者导出成公文样式的 Word 文档。</p>
+  <div class="result"><b>带来的效果：</b>风险研判从「凭感觉说」变成「有数据、有依据、有措施」。监察人员省去了翻台账汇总的时间，拿到的是一份结构清楚、能追到出处的初稿；重点时段因子会自动提醒汛期、春运这些容易忽略的变量；追问和重生成让报告能反复打磨，最终稿仍然由人确认。</div>
+
+  <h3>4.3 智能写作：把写材料的时间还给现场 <span class="key">重点</span></h3>
+  <p><b>解决什么问题。</b>月度监察报告、专项检查报告、整改通知书……这些材料格式固定、内容琐碎。写之前要翻台账凑数字、找模板套结构，写的过程还要反复调整措辞。这项功能的目标很朴素：把「找数据、套格式、凑初稿」这三件最费时的活交给系统，人只做把关和修改。</p>
+
+  <p><b>怎么用（三步）。</b></p>
+  <div class="steps">
+    <div class="step"><b>选模板</b><span>系统内置了几类常用模板：月度安全监察报告、安全监察检查报告、事故（事件）分析报告、安全问题整改通知书、年度安全监察工作总结。如果您单位有自己的格式，比如固定的月度专业监察报告、专项检查报告模板，可以把 Word、PDF 等文件传到资料中心并「设为模板」，系统就按您单位的格式来写，而不是用内置格式。</span></div>
+    <div class="step"><b>选资料</b><span>从资料中心挑参考材料，可以是以前的报告、检查信息、故障通报、会议纪要、文电，也可以临时上传本地文件。资料决定报告里的问题分类和事实细节——选得越准，成稿越贴合实际。</span></div>
+    <div class="step"><b>写一句需求，确认生成</b><span>比如「写 11 月工务专业月度监察报告，重点写施工安全和线路病害」。确认后系统先成稿，边生成边显示，写完可以继续对话修改。</span></div>
+  </div>
+
+  <p><b>关于您关心的两类报告。</b>月度专业监察报告，可以直接用内置的「月度安全监察报告」模板成文，它自带完整骨架：本月工作概况（检查次数、人员、覆盖范围、问题总数及 A/B/C 分类、与上月对比）、主要问题情况、问题整改情况、下月重点工作安排。如果本单位有固定格式，上传自己的模板后即可按本单位格式生成。专项检查报告可以用「安全监察检查报告」模板，它包含检查时间、被检查单位、检查人员、检查类型、检查依据、发现的主要问题、处理意见和工作要求，正好对应专项检查材料的常规结构；同样地，把专项检查的具体资料选进来之后，问题分类会以资料为准，不会套用模板里的旧分类。</p>
+
+  <p><b>它对模板和资料的用法讲得很明白。</b>弹窗里常显一段说明，把当前选择会怎么生成写清楚：有模板有资料，可以先按资料归纳问题类型、归入模板章节，再逐节成文；也可以一次成文；有模板没资料，就按模板骨架写，数字和事实来自台账统计；没模板，就按规范结构写——总体情况、主要问题、原因分析、整改要求。要不要「两步生成」由您自己选。这样不会出现「选了模板却不知道它起什么作用」的困惑。</p>
+
+  <div class="note"><b>数字不是编的。</b>报告里的检查次数、问题条数、整改率这些数字，来自检查信息台账的真实统计，不是让模型随便填。这一点和前面「风险研判」的纪律是一致的。</div>
+
+  <p><b>成果怎么处理。</b>写好的报告自动进「历史报告」，随时回看；内容可以在对话里继续改；需要交稿时导出 Word 文档。如果这份报告写得好，还能把它「设为模板」，下次直接套用，越用越顺手。资料中心负责统一归档，报告不会被埋在聊天记录里。</p>
+  <div class="result"><b>带来的效果：</b>一份月报从「翻台账 + 找模板 + 手写大半天」压缩到「选模板、选资料、说一句话，然后改稿」。更重要的是质量更稳：结构不会漏项，数字来自台账，问题分类以实际资料为准，本单位格式可以沉淀成模板反复使用。人把时间花在判断和修改上，而不是凑字数。</div>
+
+  <h3>4.4 其它模块：各管一摊，配合起来用</h3>
+  <table>
+    <thead><tr><th style="width:16%">模块</th><th style="width:42%">它能做什么</th><th>发挥的作用</th></tr></thead>
+    <tbody>
+      <tr><td><b>检查手册</b></td><td>按专业整理检查依据，随时查条款和判断标准。</td><td>现场遇到拿不准的问题，不用翻纸质本子，减少漏判和误判。</td></tr>
+      <tr><td><b>规章制度</b></td><td>集中存放规章文件，支持导入 PDF、Word、OFD 等常见格式，可按条款检索。</td><td>规章不再散落在各个文件夹，智能对规和风险研判也能引用到这里的内容。</td></tr>
+      <tr><td><b>工作日志</b></td><td>记录每天做了什么、还有什么没办完。</td><td>工作过程留痕，交接和回顾时有据可查。</td></tr>
+      <tr><td><b>应急电话</b></td><td>常用应急联络方式集中维护。</td><td>突发情况时不用临时翻通讯录，找人更快。</td></tr>
+      <tr><td><b>资料中心</b></td><td>统一存放模板、历史报告、导入的参考资料，可分类、可设为模板。</td><td>把散落的资料变成可复用的资产，写作时直接挑选，成果自动归档。</td></tr>
+      <tr><td><b>智能对话</b></td><td>日常问答，可指定专业角色、关联本地资料、按需联网。</td><td>把手册、台账、规章变成一个能问的助手，回答时说明参考了哪些本地资料。</td></tr>
+      <tr><td><b>智能对规</b></td><td>本地索引先找出相关条款，再由模型精排给出结论。</td><td>判断问题违反了哪条规定时有出处，AI 不可用时还能用本地匹配保底。</td></tr>
+      <tr><td><b>智能体</b></td><td>给一个任务，自动分步查数据、调工具、形成结论并复盘。</td><td>跨多个数据源的综合调查不用人工一步步来，适合较复杂的任务。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="s5">
+  <h2>五、怎么实施和使用</h2>
+
+  <h3>5.1 部署方式</h3>
+  <p>系统是一个纯静态应用，不需要装服务器，也不需要专门维护。常见有四种用法：手机上添加到主屏幕当应用用；电脑上用浏览器直接打开；放到单位内网站点上给多人访问；或者拷到 U 盘里离线启动。无论哪种方式，功能和数据格式都一样。</p>
+
+  <h3>5.2 上手步骤</h3>
+  <div class="steps">
+    <div class="step"><b>先把数据装进去</b><span>在检查信息里导入检查台账，在规章制度里导入规章文件，在资料中心导入已有的报告或本单位模板。数据只存在本机。</span></div>
+    <div class="step"><b>看一眼统计</b><span>打开检查信息的「统计」，确认三个页签的数字和台账对得上。这一步能验证导入是否完整。</span></div>
+    <div class="step"><b>维护风险清单</b><span>在「月度风险覆盖统计」里导入风险清单，按月录入应检和已检，问题让系统先自动配对、人工确认。</span></div>
+    <div class="step"><b>配置模型（可选）</b><span>要用 AI 功能时，在设置里填一次模型接口和密钥，五个智能模块共用。不配也能用全部本地功能。</span></div>
+    <div class="step"><b>开始用起来</b><span>写报告从智能写作进，做阶段分析从风险研判进，日常查条款从智能对话或对规进。</span></div>
+  </div>
+
+  <h3>5.3 数据和更新</h3>
+  <p>业务数据保存在本机，支持一键备份和恢复，换设备或重装时不会丢。应用本身支持离线打开和浏览；新版本由用户在设置里主动「检查更新」后生效，不会在后台偷偷改动。网络恢复后，需要联网的 AI 功能即可正常使用。</p>
+</section>
+
+<section id="s6">
+  <h2>六、效果总结</h2>
+  <p>这套系统做的不是加法，而是把原来分散的动作连成了一条线：</p>
+  <div class="grid">
+    <div class="box"><div class="t">看得清</div><div class="d">检查总量、问题分布、三级覆盖、月度风险对账，全部一键呈现，点开可追到原始记录。</div></div>
+    <div class="box"><div class="t">写得快</div><div class="d">月报、专项检查报告、整改通知书按模板和资料快速成稿，数字来自台账，本单位格式可沉淀复用。</div></div>
+    <div class="box"><div class="t">判得准</div><div class="d">风险研判有数据、有依据、有措施，重点时段自动提醒，结论不允许编造。</div></div>
+    <div class="box"><div class="t">用得上</div><div class="d">免安装、可离线、数据留本机，手机电脑都能用，现场网络不好也不耽误。</div></div>
+  </div>
+  <p>说到底，系统承担的是那些「必须做、但不必由人从头做」的工作。统计交给系统，覆盖交给系统，初稿交给系统，风险梳理交给系统；判断、把关和最终决定，始终在监察人员手里。这就是这套方案想达到的效果。</p>
+  <p class="muted" style="margin-top:26px;border-top:1px solid var(--line);padding-top:14px;">本方案依据系统当前版本 v4.89 的实际功能撰写。文中提到的操作入口与字段名称，均与系统界面一致。</p>
+</section>
+
+</div>
+</body>
+</html>

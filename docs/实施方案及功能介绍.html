@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>铁路安监智能辅助系统 · 实施方案及功能介绍</title>
+<style>
+  :root{
+    --navy:#16324f; --navy-2:#1f4a72; --deep:#0e2237;
+    --gold:#b78a3c; --gold-bg:#fdf8ef; --gold-line:#e6d3ae;
+    --ink:#1d2733; --ink-2:#4b5b6b; --ink-3:#7b8a99;
+    --line:#dde3ea; --line-2:#e9eef3; --card:#ffffff; --bg:#eef1f5;
+    --blue-bg:#f2f6fb; --ok:#4a8c6f; --warn:#b8763a;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Hiragino Sans GB",sans-serif;
+    -webkit-font-smoothing:antialiased; padding:28px 18px 48px; line-height:1.6;
+  }
+  .page{width:1120px;max-width:100%;margin:0 auto;background:#fff;border:1px solid #e3e8ee;border-radius:16px;overflow:hidden;box-shadow:0 18px 50px rgba(16,32,56,.10);}
+
+  /* header */
+  header{display:flex;align-items:center;gap:16px;padding:22px 30px;color:#fff;background:linear-gradient(100deg,#0e2237 0%,#16324f 55%,#1f4a72 100%);border-bottom:3px solid var(--gold);}
+  header img{width:50px;height:50px;border-radius:12px;flex-shrink:0;box-shadow:0 2px 8px rgba(0,0,0,.35);}
+  .ht{flex:1;min-width:0;}
+  .ht h1{margin:0;font-size:21px;letter-spacing:1.5px;font-weight:700;}
+  .ht .sub{margin-top:6px;font-size:12px;letter-spacing:.6px;color:#c9d7e6;}
+  .hmeta{text-align:right;font-size:11px;line-height:1.85;color:#c9d7e6;letter-spacing:.3px;}
+  .hmeta b{color:#e8c98d;font-weight:600;}
+
+  /* toc */
+  .toc{margin:0;padding:13px 30px;background:var(--blue-bg);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:7px;align-items:center;}
+  .toc .lb{font-size:11px;color:var(--ink-3);margin-right:4px;font-weight:600;}
+  .toc a{font-size:11px;color:var(--navy);text-decoration:none;background:#fff;border:1px solid var(--line);border-radius:14px;padding:3px 11px;transition:.15s;}
+  .toc a:hover{border-color:var(--gold);color:#7a5a1f;background:var(--gold-bg);}
+
+  main{padding:8px 30px 20px;}
+  section{padding:20px 0 6px;border-bottom:1px solid var(--line-2);}
+  section:last-child{border-bottom:none;}
+  .sec-h{display:flex;align-items:center;gap:10px;margin-bottom:14px;}
+  .sec-h .no{width:27px;height:27px;flex-shrink:0;border-radius:8px;background:var(--navy);color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;}
+  .sec-h h2{margin:0;font-size:16.5px;color:var(--navy);letter-spacing:.6px;font-weight:700;}
+  .sec-h .en{font-size:10px;color:var(--ink-3);letter-spacing:1px;text-transform:uppercase;margin-left:2px;}
+  .lead{font-size:12.5px;color:var(--ink-2);line-height:1.75;margin:0 0 13px;}
+  .lead b{color:var(--navy);font-weight:600;}
+  h3.sub-h{font-size:13px;color:var(--navy);margin:16px 0 9px;letter-spacing:.4px;font-weight:700;padding-left:9px;border-left:3px solid var(--gold);}
+
+  /* intro strip */
+  .intro{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:6px;}
+  .intro .it{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;padding:11px 12px;text-align:center;}
+  .intro .it .n{font-size:20px;color:var(--navy);font-weight:700;line-height:1.1;}
+  .intro .it .n small{font-size:11px;font-weight:600;}
+  .intro .it .d{font-size:10.5px;color:var(--ink-3);margin-top:4px;}
+
+  /* feature grid */
+  .grid{display:grid;gap:9px;}
+  .g2{grid-template-columns:repeat(2,1fr);}
+  .g3{grid-template-columns:repeat(3,1fr);}
+  .g4{grid-template-columns:repeat(4,1fr);}
+  .card{border:1px solid var(--line);border-radius:10px;padding:11px 12px;background:#fff;}
+  .card .t{font-size:12.5px;font-weight:700;color:var(--navy);margin-bottom:4px;letter-spacing:.3px;display:flex;align-items:center;gap:6px;}
+  .card .t .ico{font-size:13px;}
+  .card .d{font-size:11px;color:var(--ink-2);line-height:1.6;}
+  .card.ai{background:var(--gold-bg);border-color:var(--gold-line);}
+  .card.ai .t{color:#7a5a1f;}
+  .tag{display:inline-block;font-size:9.5px;color:var(--ink-3);background:var(--blue-bg);border:1px solid var(--line);border-radius:5px;padding:1px 6px;margin:3px 3px 0 0;}
+  .tag.g{color:#7a5a1f;background:#fff;border-color:var(--gold-line);}
+
+  /* table */
+  table{width:100%;border-collapse:collapse;font-size:11.3px;margin-top:4px;background:#fff;border:1px solid var(--line);border-radius:9px;overflow:hidden;}
+  th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line-2);vertical-align:top;}
+  th{background:var(--blue-bg);color:var(--navy);font-weight:700;font-size:11px;letter-spacing:.3px;}
+  tr:last-child td{border-bottom:none;}
+  td .k{color:var(--navy);font-weight:600;}
+  .pill{display:inline-block;font-size:9.5px;font-weight:600;border-radius:10px;padding:1px 8px;}
+  .pill.ok{background:#eaf4ef;color:var(--ok);}
+  .pill.warn{background:#faf1e9;color:var(--warn);}
+  .pill.navy{background:var(--blue-bg);color:var(--navy);}
+
+  /* steps */
+  .steps{position:relative;margin-top:6px;}
+  .step{display:grid;grid-template-columns:34px 1fr;gap:12px;padding-bottom:14px;position:relative;}
+  .step:not(:last-child)::before{content:"";position:absolute;left:16px;top:30px;bottom:0;width:1px;background:repeating-linear-gradient(to bottom,#c3ced9 0 3px,transparent 3px 6px);}
+  .step .dot{width:34px;height:34px;border-radius:50%;background:var(--navy);color:#fff;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;position:relative;z-index:1;}
+  .step .dot.g{background:var(--gold);}
+  .step .bd .t{font-size:12.5px;font-weight:700;color:var(--navy);margin-bottom:3px;}
+  .step .bd .t span{font-size:10px;color:var(--ink-3);font-weight:500;margin-left:6px;}
+  .step .bd .d{font-size:11px;color:var(--ink-2);line-height:1.6;}
+
+  /* note */
+  .note{margin-top:10px;font-size:10.8px;color:var(--ink-2);line-height:1.7;background:var(--blue-bg);border:1px solid var(--line);border-left:3px solid var(--navy);border-radius:7px;padding:9px 12px;}
+  .note.g{background:var(--gold-bg);border-color:var(--gold-line);border-left-color:var(--gold);}
+  .note b{color:var(--navy);font-weight:700;}
+  .note.g b{color:#7a5a1f;}
+
+  ul.clean{margin:6px 0 0;padding-left:16px;}
+  ul.clean li{font-size:11px;color:var(--ink-2);line-height:1.7;margin-bottom:2px;}
+  ul.clean li b{color:var(--navy);}
+
+  code{font-family:"SFMono-Regular",Consolas,monospace;font-size:10.5px;background:#f4f6f9;border:1px solid var(--line-2);border-radius:4px;padding:1px 5px;color:#2a4a6b;}
+
+  .map{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:4px;}
+  .map .m{border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:#fbfcfe;}
+  .map .m .t{font-size:11.5px;font-weight:700;color:var(--navy);margin-bottom:4px;}
+  .map .m .d{font-size:10.5px;color:var(--ink-2);line-height:1.6;}
+  .map .m .d b{color:var(--navy);}
+
+  footer{padding:14px 30px 20px;font-size:10px;color:#9aa8b6;line-height:1.7;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:1px solid var(--line-2);}
+  .printbtn{position:fixed;right:18px;top:16px;z-index:9;border:none;border-radius:20px;cursor:pointer;background:var(--navy);color:#fff;font-size:12px;padding:8px 15px;letter-spacing:.5px;box-shadow:0 4px 14px rgba(16,32,56,.28);}
+  .printbtn:hover{background:var(--navy-2);}
+
+  @media print{
+    body{background:#fff;padding:0;}
+    .page{box-shadow:none;border:none;width:100%;border-radius:0;}
+    .printbtn,.toc{display:none;}
+    @page{size:A4 portrait;margin:10mm;}
+    section,.card,.step,.map .m{break-inside:avoid;}
+    header{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    th,.pill,.note,.step .dot{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  }
+</style>
+</head>
+<body>
+<button class="printbtn" onclick="window.print()">打印 / 另存 PDF</button>
+
+<div class="page">
+  <header>
+    <img src="../icons/icon-192.png" alt="">
+    <div class="ht">
+      <h1>铁路安监智能辅助系统 · 实施方案及功能介绍</h1>
+      <div class="sub">纯静态 PWA ｜ 本地优先 ｜ 七大业务面板 + 六类智能能力 ｜ 零自建服务端</div>
+    </div>
+    <div class="hmeta">
+      版本 <b>v4.89</b><br>
+      构建 <b>20261204_093631</b><br>
+      2026-12-04 · 内部资料
+    </div>
+  </header>
+
+  <nav class="toc">
+    <span class="lb">快速跳转</span>
+    <a href="#s1">① 系统概述</a>
+    <a href="#s2">② 功能介绍</a>
+    <a href="#s3">③ 技术架构</a>
+    <a href="#s4">④ 实施方案</a>
+    <a href="#s5">⑤ 安全与运维</a>
+    <a href="#s6">⑥ 验收清单</a>
+  </nav>
+
+  <main>
+
+    <!-- ① 系统概述 -->
+    <section id="s1">
+      <div class="sec-h"><div class="no">1</div><h2>系统概述</h2><span class="en">Overview</span></div>
+      <p class="lead">本系统是一套面向铁路安全监督场景的 <b>纯静态 PWA 单页应用</b>。检查手册、检查信息、规章制度、应急电话、工作日志、资料中心、智能助手七大能力集于一体；<b>业务数据全部留存本机</b>（IndexedDB + localStorage），不设自建服务端、无后台进程、无数据回传。仅在「系统更新」与用户主动配置的「AI 推理」时才产生对外请求。</p>
+      <div class="intro">
+        <div class="it"><div class="n">7</div><div class="d">业务面板</div></div>
+        <div class="it"><div class="n">6</div><div class="d">AI 智能能力</div></div>
+        <div class="it"><div class="n">27</div><div class="d">前端功能模块</div></div>
+        <div class="it"><div class="n">0</div><div class="d">自建服务端</div></div>
+      </div>
+      <h3 class="sub-h">核心特性</h3>
+      <div class="grid g4">
+        <div class="card"><div class="t"><span class="ico">🛡️</span>本地优先</div><div class="d">数据留在本机浏览器，联网只补理论政策，本单位事实只来自本地台账。</div></div>
+        <div class="card"><div class="t"><span class="ico">📴</span>离线可用</div><div class="d">Service Worker 版本化缓存壳，断网、折叠开合、切页均走本机缓存。</div></div>
+        <div class="card"><div class="t"><span class="ico">🤖</span>AI 辅助</div><div class="d">查条款、写材料、做研判、自主执行任务，条款级引用可溯源。</div></div>
+        <div class="card"><div class="t"><span class="ico">🔌</span>多端一致</div><div class="d">浏览器 / PWA / U 盘 / 手机同一套代码，密钥仅存本机一处切换全模块生效。</div></div>
+      </div>
+    </section>
+
+    <!-- ② 功能介绍 -->
+    <section id="s2">
+      <div class="sec-h"><div class="no">2</div><h2>功能介绍</h2><span class="en">Features</span></div>
+
+      <h3 class="sub-h">2.1 七大业务面板</h3>
+      <div class="grid g3">
+        <div class="card"><div class="t">📑 检查手册</div><div class="d">章·节·条·款四级目录，专业筛选、大纲浏览、全文速查；平行维护「事故案例」库，同一导入管线互不覆盖。支持 JSON / DOCX / TXT / MD 导入。</div></div>
+        <div class="card"><div class="t">📋 检查信息</div><div class="d">问题录入与性质/时间/类别/描述/依据/单位六维检索，最多 4 关键词、智能搜索、统计分析；新增各单位<b>覆盖情况统计</b>（三级机构解析 + 按一级单位一键导出）。支持 XLSX / XLS / CSV / JSON。</div></div>
+        <div class="card"><div class="t">⚖️ 规章制度</div><div class="d">分专业建库、目录浏览、全文检索、条款比对高亮；PDF / OFD / Word 导入自动还原版式并去水印。支持 PDF / DOCX / OFD / JSON / ZIP。</div></div>
+        <div class="card"><div class="t">📔 工作日志</div><div class="d">工作写实与问题记录，文本/图片/视频三种输入，备忘提醒与日历回溯；「✨ 一键修改」AI 润色并支持撤销。</div></div>
+        <div class="card"><div class="t">📞 应急电话</div><div class="d">站段与岗位通讯录，站名/单位/线名检索，移动端一键拨号。支持 XLSX / XLS / CSV / JSON。</div></div>
+        <div class="card"><div class="t">🗂️ 资料中心</div><div class="d">写作资料、检查信息、规章、日志、历史报告聚合查阅；按类型分块 / 按时间两种视图，供写作与研判引用。</div></div>
+      </div>
+
+      <h3 class="sub-h">2.2 智能助手 · 六类 AI 能力（统一入口）</h3>
+      <div class="grid g3">
+        <div class="card ai"><div class="t">💬 智能对话</div><div class="d">流式回答；15 项角色（含按问题自动判专业）；关联数据 9 类可「🔮 自动关联」；联网搜索、FIM 中间补全、语音 ASR、OCR、附件与内嵌网页；回答尾部列「本次参考」可溯源。</div></div>
+        <div class="card ai"><div class="t">🔍 智能对规</div><div class="d">两阶段：本地知识库召回候选条款 → AI 精排判定；索引不可用自动退关键词召回；输出依据与整改口径，支持候选词勾选与随时停止。</div></div>
+        <div class="card ai"><div class="t">✍️ 智能写作</div><div class="d">自然语言需求 → 自动检索本地资料 → 按模板成文；「两步生成」先出资料归类表再按章节成文，引用规章到条款层级，导出规范公文。</div></div>
+        <div class="card ai"><div class="t">📈 风险研判</div><div class="d">基于本地检查信息 + 规章，配置时间范围、责任单位、研判重点与输出格式；6 类数据源显示命中条数，叠加春运/暑运/汛期等重点时段因子。</div></div>
+        <div class="card ai"><div class="t">🧠 智能体（ReAct）</div><div class="d">自主规划、多步调工具、任务记忆与结束复盘；25 个工具（5 常驻 + 11 组按意图召回）；可设定目标持续自主盯控（5 分钟轮询、6 小时冷却）。</div></div>
+        <div class="card ai"><div class="t">📚 知识库检索 KB</div><div class="d">分块索引 + 相关性排序 + 证据注入，为条款级引用提供跨源证据；支持载入索引、一键重建、检索自测与统一检索层开关。</div></div>
+      </div>
+      <div class="note g"><b>三项支撑机制：</b>语义缓存（15 分钟内同问复用，带附件不读不写）· 上下文注入（当前模块 + 编辑会话，指代有据）· 引用溯源（回答尾部列本次参考，可核对原文）。另设「豆包网页版」iframe 入口，标注为第三方服务。</div>
+
+      <h3 class="sub-h">2.3 模型接入</h3>
+      <p class="lead">支持多厂商大模型按需配置与切换：<b>DeepSeek（主力：deepseek-flash 多模态 / deepseek-v4-pro 复杂推理）、通义千问、智谱 GLM、OpenAI 兼容接口、Anthropic 兼容通道</b>，白名单另含月之暗面、百川、阶跃等。设置 → 接口 → 「🔧 API 配置」新增模型（名称 / 地址 / 模型名 / Key），一键预设 DeepSeek V4.1 Flash；密钥<b>仅存本机 localStorage、不随备份导出</b>，设为当前即全模块生效。</p>
+
+      <h3 class="sub-h">2.4 数据导入导出与备份</h3>
+      <table>
+        <tr><th style="width:130px;">类别</th><th>支持格式 / 说明</th></tr>
+        <tr><td><span class="k">导入</span></td><td>手册/案例 JSON·DOCX·TXT·MD；台账/电话 XLSX·XLS·CSV·JSON；规章 PDF·DOCX·OFD·JSON·ZIP；对话附件含图片。OFD 为纯本地解包解析（ZIP 容器 + DOMParser），按注释/图层/版式三类判据去水印。</td></tr>
+        <tr><td><span class="k">导出</span></td><td>公文 DOCX（真 OOXML，内置 GB/T 9704-2012 党政机关公文排版，支持模板占位符填充）；表格可转 XLSX；各模块 JSON；单文件 HTML 兜底备份。</td></tr>
+        <tr><td><span class="k">备份恢复</span></td><td>优先 ZIP（媒体独立条目、体积友好），JSZip 失败回退单文件 HTML；恢复接受 .zip/.html/.htm，展示导出时间/版本/各模块条数后确认，可选「追加 / 覆盖」；<b>备份不含 API Key</b>。</td></tr>
+      </table>
+
+      <h3 class="sub-h">2.5 离线与更新机制</h3>
+      <div class="map">
+        <div class="m"><div class="t">🔒 网络门禁</div><div class="d">仅放行 <b>更新 / 清缓存 / AI 推理 / 天气</b>，其余远程请求一律拦截并计数；可在「关于系统」面板自证被拦次数与最近 URL。清空 AI 白名单即可变纯本地工具。</div></div>
+        <div class="m"><div class="t">💾 缓存策略</div><div class="d">导航与静态资源 CacheFirst；版本化缓存壳整包更换；install 不自动 skipWaiting，新版本由用户点「立即更新」触发。</div></div>
+        <div class="m"><div class="t">🔄 检查更新</div><div class="d">手动检查 + 启动 30 秒必查 + 网络恢复补查；判定新版本后才下载；<b>先缓存后更新</b>（后台下整包到带新戳缓存），点更新即秒开。</div></div>
+        <div class="m"><div class="t">📴 离线边界</div><div class="d">刷新 / 重启 / 折叠开合均走离线缓存；仅清缓存与系统更新走远程，符合既定口径。</div></div>
+      </div>
+    </section>
+
+    <!-- ③ 技术架构 -->
+    <section id="s3">
+      <div class="sec-h"><div class="no">3</div><h2>技术架构</h2><span class="en">Architecture</span></div>
+      <p class="lead">系统采用<b>六层架构</b>，浏览器即运行时。详细图示见同目录 <code>系统架构图.html</code> 与 <code>智能体架构图.html</code>。</p>
+      <table>
+        <tr><th style="width:110px;">层级</th><th>职责</th></tr>
+        <tr><td><span class="k">① 终端形态</span></td><td>浏览器标签页 / 桌面 PWA / U 盘本机服务 / 手机端，同一套代码。</td></tr>
+        <tr><td><span class="k">② 交互层</span></td><td>七大面板单页切换；折叠屏 / 横竖屏 / 手势；页面状态保留当前面板与编辑会话。</td></tr>
+        <tr><td><span class="k">③ 业务功能</span></td><td>手册、台账、规章、日志、电话、资料六项核心能力，离线可查可录入可归档。</td></tr>
+        <tr><td><span class="k">④ AI 能力</span></td><td>对话 / 对规 / 写作 / 研判 / 智能体 / KB 检索；本地举证 → 模型生成 → 引用回填。</td></tr>
+        <tr><td><span class="k">⑤ 数据资产</span></td><td>IndexedDB 结构化数据 + localStorage 配置状态 + 文件产物（备份 ZIP / 单文件 HTML / DOCX·XLSX）。</td></tr>
+        <tr><td><span class="k">⑥ 运行底座</span></td><td>Service Worker 离线壳、网络门禁、PWA 安装更新、导入版式还原、导出引擎、可观测性。</td></tr>
+      </table>
+      <div class="note"><b>技术栈：</b>原生 HTML + CSS + JavaScript（无前端框架、无构建步骤），JSZip 处理 DOCX/OFD/ZIP，浏览器原生 IndexedDB / Service Worker / Web Speech。静态托管即可运行，任何静态服务器或 <code>file://</code> 均可打开。</div>
+    </section>
+
+    <!-- ④ 实施方案 -->
+    <section id="s4">
+      <div class="sec-h"><div class="no">4</div><h2>实施方案</h2><span class="en">Implementation</span></div>
+
+      <h3 class="sub-h">4.1 部署形态（按场景选择）</h3>
+      <table>
+        <tr><th style="width:120px;">形态</th><th>适用</th><th>方式</th></tr>
+        <tr><td><span class="k">在线访问</span></td><td>多设备随时可用</td><td>GitHub Pages ×3：<code>haibing321.github.io/36075739-{1,2,3}</code>（换设备可用）。<code>git push</code> 后自动构建。</td></tr>
+        <tr><td><span class="k">第四地址</span></td><td>备用在线入口</td><td>EdgeOne Makers：<code>rail-security-ai-gszjzxqd.edgeone.cool</code>。当前为带 token 预览（约 3h 有效、绑定本机），需在控制台绑正式域名转长效公开。CloudStudio 因上传通道故障已弃用。</td></tr>
+        <tr><td><span class="k">U 盘离线</span></td><td>无网络 / 涉密现场</td><td>Windows 双击 <code>启动（双击运行）.bat</code>；麒麟 Linux 执行 <code>bash start-linux.sh</code>，本机起静态服务。</td></tr>
+        <tr><td><span class="k">PWA 安装</span></td><td>桌面 / 手机常驻</td><td>浏览器「添加到主屏幕 / 安装应用」，独立窗口、离线秒开。</td></tr>
+      </table>
+
+      <h3 class="sub-h">4.2 版本管理与发布流程</h3>
+      <div class="note g"><b>单一版本源铁律：</b><code>src/js/app.js</code> 的 <code>APP_VERSION</code> 为唯一版本源，注入设置面板与关于面板。发版须同步三处——<code>APP_VERSION</code>、<code>version.json</code> 的 <code>version</code>、<code>sw.js</code> 的 <code>CACHE_VERSION</code>（与 <code>version.json</code> 的 <code>sw</code>/<code>build</code>）。pre-commit 钩子自动 bump SW，提交后须核对三处一致。关于面板只保留最近 2 个版本。</div>
+      <div class="steps">
+        <div class="step"><div class="dot">1</div><div class="bd"><div class="t">对齐版本号 <span>app.js + version.json + 关于面板</span></div><div class="d">修改 <code>APP_VERSION</code> 与 <code>index.html</code> 静态回退值，提交时 pre-commit 钩子自动 bump <code>sw.js</code> 与 <code>version.json</code> 的 sw/build。</div></div></div>
+        <div class="step"><div class="dot">2</div><div class="bd"><div class="t">推送三仓库 <span>Pages ×3</span></div><div class="d">SSH 分别推 <code>36075739-1/2/3</code> 的 main；以 <code>git ls-remote</code> 为真，本地 ref 可能陈旧；如遇构建滞后用空提交触发重建。</div></div></div>
+        <div class="step"><div class="dot g">3</div><div class="bd"><div class="t">部署第四地址 <span>EdgeOne Makers</span></div><div class="d">从<b>物理干净暂存目录</b>部署（剔除 .git / 测试数据 zip / scripts 等），确保大文件不上传；部署后到「关于系统」核对版本号。</div></div></div>
+        <div class="step"><div class="dot g">4</div><div class="bd"><div class="t">回源验证 <span>版本号一致性</span></div><div class="d">约 80 秒后 curl 三地址 <code>version.json</code>，确认 version / build / sw 一致、无滞后。</div></div></div>
+      </div>
+
+      <h3 class="sub-h">4.3 数据准备与初始化</h3>
+      <ul class="clean">
+        <li><b>① 准备数据源：</b>检查手册（章节条款）、检查信息台账（XLSX/CSV）、规章制度（PDF/OFD/DOCX）、应急电话（XLSX），按各面板格式整理。</li>
+        <li><b>② 逐面板导入：</b>设置 → 数据 → 对应模块「导入」；规章导入自动去水印并还原版式，导入后在面板内核对目录与全文检索。</li>
+        <li><b>③ 建知识库索引：</b>设置 → 数据 → 知识库 →「载入索引 / 一键重建」；按规模选择检查信息索引范围（1 万 / 2 万 / 全部），用「检索自测」验证召回。</li>
+        <li><b>④ 配置 AI（可选）：</b>设置 → 接口 → API 配置，新增模型并设为当前；未配置时不影响离线业务功能，仅 AI 能力不可用。</li>
+        <li><b>⑤ 首次备份：</b>设置 → 数据 →「导出全局数据」，生成 ZIP 存档；备份不含 API Key，可安全分发。</li>
+      </ul>
+
+      <h3 class="sub-h">4.4 实施路线图</h3>
+      <div class="steps">
+        <div class="step"><div class="dot">1</div><div class="bd"><div class="t">环境准备</div><div class="d">确定部署形态（在线 / U 盘 / PWA）；在线则确认托管地址可访问，离线则准备启动器与校验清单。</div></div></div>
+        <div class="step"><div class="dot">2</div><div class="bd"><div class="t">部署上线</div><div class="d">按 4.1 选定形态发布应用；PWA / U 盘形态完成一次安装或本机启动验证。</div></div></div>
+        <div class="step"><div class="dot">3</div><div class="bd"><div class="t">数据初始化</div><div class="d">按 4.3 导入业务数据、建索引、首备；核对各面板数据量与检索结果。</div></div></div>
+        <div class="step"><div class="dot g">4</div><div class="bd"><div class="t">AI 配置（可选）</div><div class="d">配置模型 API Key，逐项试用对话 / 对规 / 写作 / 研判 / 智能体，验证引用溯源与联网口径。</div></div></div>
+        <div class="step"><div class="dot g">5</div><div class="bd"><div class="t">试运行与验收</div><div class="d">按第 6 节清单逐项验收，重点验证离线门禁、折叠开合、更新机制与备份恢复。</div></div></div>
+        <div class="step"><div class="dot g">6</div><div class="bd"><div class="t">日常运维</div><div class="d">版本更新走第 4.2 流程；定期备份；用「关于系统」离线诊断与性能报告排查异常。</div></div></div>
+      </div>
+    </section>
+
+    <!-- ⑤ 安全与运维 -->
+    <section id="s5">
+      <div class="sec-h"><div class="no">5</div><h2>安全与运维</h2><span class="en">Security & Ops</span></div>
+      <div class="grid g2">
+        <div class="card"><div class="t">🔐 数据安全</div><div class="d">纯静态网页 + 本地启动脚本：无 exe、无自启、无后台进程、无数据回传。联网仅限系统更新与用户自配 AI 接口。密钥只存本机、不随备份导出。</div></div>
+        <div class="card"><div class="t">🧯 杀软误报处置</div><div class="d">「较大的 HTML + 下载能力」与「PowerShell 本地服务脚本」易被误判为 HTML/Downloader。处置：隔离区恢复并加信任；Windows 双击 <code>校验文件完整性.bat</code>，麒麟执行 <code>sha256sum -c SHA256SUMS.txt</code>；压缩包先「解除锁定」。</div></div>
+        <div class="card"><div class="t">📦 U 盘交付清单</div><div class="d">只拷运行文件：应用本体（index.html / sw.js / manifest.json / favicon.ico / version.json / icons / src）、启动器、校验与说明文档。<b>不要拷</b> .git / scripts / docs / node_modules / *.zip / *.md。</div></div>
+        <div class="card"><div class="t">🩺 可观测性</div><div class="d">设置 → 通用开启调试后，「关于系统」显示离线诊断（被拦请求 / 最近 URL）、一键修复入口；数据区可导出错误日志与性能报告。</div></div>
+      </div>
+      <div class="note"><b>编码约定：</b><code>.bat</code> 须 CRLF 无 BOM，<code>.ps1</code> 纯 ASCII，<code>.sh</code> LF 无 BOM，中文说明文档 UTF-8 BOM + CRLF。改动后先跑 <code>scripts/normalize-encodings.js</code> 再生成哈希清单，否则清单与真实字节不一致。</div>
+    </section>
+
+    <!-- ⑥ 验收清单 -->
+    <section id="s6">
+      <div class="sec-h"><div class="no">6</div><h2>验收清单</h2><span class="en">Checklist</span></div>
+      <table>
+        <tr><th style="width:36px;">✓</th><th style="width:150px;">验收项</th><th>判据</th></tr>
+        <tr><td>□</td><td><span class="k">版本号</span></td><td>「设置 → 检查更新」与「关于系统」显示 v4.89；app.js / version.json / sw.js 三处一致。</td></tr>
+        <tr><td>□</td><td><span class="k">七大面板</span></td><td>手册 / 检查信息 / 规章 / 日志 / 电话 / 资料 / 智能助手均可打开，切换正常。</td></tr>
+        <tr><td>□</td><td><span class="k">数据检索</span></td><td>各面板按关键词检索有结果；检查信息「覆盖情况」三级机构归类正确、条数可点开看明细。</td></tr>
+        <tr><td>□</td><td><span class="k">AI 能力</span></td><td>对话 / 对规 / 写作 / 研判 / 智能体可用；回答尾部「本次参考」有真实引用；未配置 Key 时离线功能不受影响。</td></tr>
+        <tr><td>□</td><td><span class="k">离线门禁</span></td><td>断网后刷新 / 重启 / 折叠开合均可用；「关于系统」离线诊断显示远程请求被拦计数。</td></tr>
+        <tr><td>□</td><td><span class="k">更新机制</span></td><td>发现新版本后提示「先缓存后更新」，点立即更新后秒开且版本号递增。</td></tr>
+        <tr><td>□</td><td><span class="k">备份恢复</span></td><td>导出 ZIP 成功；恢复时展示条数确认，追加 / 覆盖两种模式均正确，备份不含 Key。</td></tr>
+        <tr><td>□</td><td><span class="k">多端可用</span></td><td>Pages×3 换设备可访问；U 盘启动器在 Windows / 麒麟可用；手机端 PWA 安装正常。</td></tr>
+      </table>
+      <div class="note g"><b>交付提示：</b>四地址当前均为 v4.89。Pages×3 换设备随时可用；EdgeOne 链接带 token、约 3 小时过期且绑定本机，需在 EdgeOne 控制台绑正式域名才能长效公开。</div>
+    </section>
+
+  </main>
+
+  <footer>
+    <span>依据当前代码结构绘制：7 个业务面板 · 6 类 AI 能力 · 27 个前端模块 · 单页应用（index.html + src/js/modules）</span>
+    <span>铁路安监智能辅助系统 · v4.89 · 2026-12-04</span>
+  </footer>
+</div>
+</body>
+</html>

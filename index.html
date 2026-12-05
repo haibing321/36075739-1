@@ -671,7 +671,9 @@
                     <!-- 统计分析面板 -->
                     <div id="issue-statsPanel" style="display:none;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-top:12px;">
                         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-                            <span style="font-weight:700;font-size:0.95rem;color:var(--primary);">📊 数据统计分析</span>
+                            <!-- 【2026-12-05】面板标题不再叫「数据统计分析」：那已变成下方三个并列按钮之一，
+                                 这里只作为整个统计面板的总标题，避免同一个名字出现两次。 -->
+                            <span style="font-weight:700;font-size:0.95rem;color:var(--primary);">📊 检查数据统计</span>
                             <button onclick="document.getElementById('issue-statsPanel').style.display='none'" style="background:none;border:none;font-size:1.1rem;cursor:pointer;color:#888;">✕</button>
                         </div>
                         <div id="issue-statsContent" style="display:flex;flex-wrap:wrap;gap:16px;"></div>
@@ -1821,6 +1823,13 @@
     <script src="src/js/modules/perfMonitor.js" defer></script>
     <script src="src/js/modules/diary.js" defer></script>
     <script src="src/js/modules/issue.js" defer></script>
+    <!-- 【2026-12-03】月度风险检查覆盖：与「检查信息 → 数据统计 → 覆盖情况」并列的第二个视角。
+         风险清单自建 risk_items；检查记录直接读 issue.js 的台帐（window.getIssueData），不复制数据。
+         故必须排在 issue.js 之后（运行时依赖，非加载时依赖）。 -->
+    <!-- AI 智能匹配引擎：只依赖 doubao-common.js 暴露的 dsCallOnce / dsParseJsonLoose（运行时调用），
+         放在 risk-coverage.js 之前，让依赖方向一眼可见；缺它时风险覆盖模块自动退回关键词规则匹配。 -->
+    <script src="src/js/modules/risk-ai-match.js" defer></script>
+    <script src="src/js/modules/risk-coverage.js" defer></script>
     <script src="src/js/modules/rule.js" defer></script>
     <script src="src/js/modules/memo.js" defer></script>
     <script src="src/js/modules/phone.js" defer></script>

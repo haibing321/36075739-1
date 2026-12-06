@@ -536,32 +536,32 @@
             'function detailsJson(obj){var de=document.createElement("details");var su=document.createElement("summary");su.textContent="查看原始 JSON";de.appendChild(su);var pre=document.createElement("pre");pre.textContent=JSON.stringify(obj,null,2);de.appendChild(pre);return de;}',
             'function table(headers,rows){var t=document.createElement("table");var thead=document.createElement("thead");var tr=document.createElement("tr");headers.forEach(function(h){var th=document.createElement("th");th.textContent=h;tr.appendChild(th);});thead.appendChild(tr);t.appendChild(thead);var tb=document.createElement("tbody");rows.forEach(function(r){var tr2=document.createElement("tr");r.forEach(function(c){var td=document.createElement("td");td.innerHTML=c;tr2.appendChild(td);});tb.appendChild(tr2);});t.appendChild(tb);return t;}',
             'var root=document.getElementById("root");',
-            '(function(){var a=M.issues||[];var s=sec("检查信息",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.issues||[];var s=sec("检查信息",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'var rows=a.map(function(i){return [esc(i["性质"]||i.nature||""),esc(i.datetime||i["时间"]||""),esc(i.category||i["类别"]||""),esc(i.content||i["问题描述"]||""),esc(i.regulation||i["规章依据"]||""),esc(i.unit||i["单位"]||"")];});',
             's.appendChild(table(["性质","时间","类别","问题描述","规章依据","单位"],rows));root.appendChild(s);})();',
-            '(function(){var a=M.rules||[];var arr=[];if(a.length===1&&a[0]&&a[0].data)arr=a[0].data;else arr=a;var s=sec("规章制度",arr.length);if(!arr.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.rules||[];var arr=[];if(a.length===1&&a[0]&&a[0].data)arr=a[0].data;else arr=a;var s=sec("规章制度",arr.length);if(!arr.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'arr.forEach(function(r){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=r.title||"（无标题）";it.appendChild(t);if(r.content){var c=document.createElement("div");c.innerHTML=esc(r.content);it.appendChild(c);}',
             'if(r.images){r.images.forEach(function(im){if(im&&(im.base64||(im.data&&im.data.base64))){var img=document.createElement("img");img.src="data:image/jpeg;base64,"+(im.base64||im.data.base64);it.appendChild(img);}});}',
             'it.appendChild(detailsJson(r));s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=M.diary||[];var s=sec("工作日志",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.diary||[];var s=sec("工作日志",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(d){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=(d.date||"")+(d.weather?"（"+d.weather+"）":"");it.appendChild(t);var c=document.createElement("div");c.textContent=d.content||"";it.appendChild(c);s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=(M.attendance&&typeof M.attendance==="object")?M.attendance:{};var keys=Object.keys(a);var s=sec("考勤记录",keys.length);if(!keys.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=(M.attendance&&typeof M.attendance==="object")?M.attendance:{};var keys=Object.keys(a);var s=sec("考勤记录",keys.length);if(!keys.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'var rows=keys.slice().sort().map(function(k){var v=a[k];if(Array.isArray(v))v=v.join(", ");return [esc(k),esc(v||"")];});s.appendChild(table(["日期","考勤码"],rows));root.appendChild(s);})();',
-            '(function(){var a=M.phone||[];var s=sec("应急电话",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.phone||[];var s=sec("应急电话",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'var rows=a.map(function(p){return [esc(p.name||p.contact||""),esc(p.phone||p.number||""),esc(p.dept||p.unit||"")];});s.appendChild(table(["名称","电话","单位/部门"],rows));root.appendChild(s);})();',
-            '(function(){var a=M.handbook||[];var s=sec("安全检查手册",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.handbook||[];var s=sec("安全检查手册",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(h){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=[h.chapter,h.section,h.item,h.subitem].filter(Boolean).join(" / ");it.appendChild(t);if(h.content){var c=document.createElement("div");c.textContent=h.content;it.appendChild(c);}s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=M.writingMaterials||[];var s=sec("写作资料库",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.writingMaterials||[];var s=sec("写作资料库",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(m){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=m.title||"（无标题）";it.appendChild(t);if(m.content){var c=document.createElement("div");c.innerHTML=esc(String(m.content||"").slice(0,500));it.appendChild(c);}it.appendChild(detailsJson(m));s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=M.writingReports||[];var s=sec("历史报告",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.writingReports||[];var s=sec("历史报告",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(r){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=r.title||"（无标题）";it.appendChild(t);if(r.content){var c=document.createElement("div");c.innerHTML=esc(String(r.content||"").slice(0,500));it.appendChild(c);}it.appendChild(detailsJson(r));s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var arr=[];if(Array.isArray(M.dsConversations))arr=arr.concat(M.dsConversations);if(Array.isArray(M.dsChatHistory))arr=arr.concat(M.dsChatHistory);var s=sec("对话记录",arr.length);if(!arr.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var arr=[];if(Array.isArray(M.dsConversations))arr=arr.concat(M.dsConversations);if(Array.isArray(M.dsChatHistory))arr=arr.concat(M.dsChatHistory);var s=sec("对话记录",arr.length);if(!arr.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'arr.forEach(function(cv){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=(cv.title||cv.name||"会话 "+(cv.id||""));it.appendChild(t);it.appendChild(detailsJson(cv));s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=M.termLibrary||[];var s=sec("铁路专业术语库",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.termLibrary||[];var s=sec("铁路专业术语库",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(tm){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="t";t.textContent=(tm.term||tm.name||"")+(tm.category?"（"+tm.category+"）":"");it.appendChild(t);if(tm.definition||tm.desc){var c=document.createElement("div");c.textContent=tm.definition||tm.desc;it.appendChild(c);}s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=M.memos||[];var s=sec("备忘录",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.memos||[];var s=sec("备忘录",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(mo){var it=document.createElement("div");it.className="item";var c=document.createElement("div");c.textContent=(mo.content||mo.text||JSON.stringify(mo));it.appendChild(c);s.appendChild(it);});root.appendChild(s);})();',
-            '(function(){var a=M.diaryMedia||[];var s=sec("多媒体附件",a.length);if(!a.length){s.innerHTML="<p class="empty">（无数据）</p>";root.appendChild(s);return;}',
+            '(function(){var a=M.diaryMedia||[];var s=sec("多媒体附件",a.length);if(!a.length){s.innerHTML=\'<p class="empty">（无数据）</p>\';root.appendChild(s);return;}',
             'a.forEach(function(m){var it=document.createElement("div");it.className="item";var t=document.createElement("div");t.className="m";t.textContent=(m.type||"")+" · "+(m.captureTime||"");it.appendChild(t);var b64=m.blobBase64||(m.blob&&m.blob.base64);if(b64){var img=document.createElement("img");img.src="data:"+(m.type||"image/jpeg")+";base64,"+b64;it.appendChild(img);}s.appendChild(it);});root.appendChild(s);})();',
             '})();',
             '<\/script>',
@@ -580,14 +580,37 @@
      * 【2026-09-21】从 HTML 单文件备份中取出备份对象。
      *   HTML 备份（移动端系统分享不可用时的兜底）把完整数据内嵌成 `var D=JSON.parse("<JSON文本>");`
      *   —— 这里做两层解析：先取 JS 字符串字面量，再 parse 出备份对象。
+     *
+     * 【2026-12-06 修复「无法从该 HTML 中解析出备份数据」】原实现用惰性正则
+     *   /var\s+D\s*=\s*JSON\.parse\(([\s\S]*?)\)\s*;/ 抓取参数 —— 只要**用户数据正文里出现过 `);`**，
+     *   匹配就会在那一处提前截断，JSON.parse 抛 Unterminated string，整份备份被判为
+     *   「不是本系统导出的备份」。实测用户 98MB 备份（正文含里程备注 "…11.7km);树屏…"）在第
+     *   295 万字符处即被截断，而真实字面量长 4914 万字符。
+     *   现改为按 JS 字符串字面量规则逐字符扫描（反斜杠转义整体跳过）定位收尾引号，
+     *   与数据内容里出现什么字符完全无关。
      */
     function _extractBackupFromHtml(text) {
         try {
-            var m = String(text || '').match(/var\s+D\s*=\s*JSON\.parse\(([\s\S]*?)\)\s*;/);
-            if (!m) return null;
-            var inner = JSON.parse(m[1]);                 // ← 第一层：字符串字面量 → 内嵌 JSON 文本
+            var s = String(text || '');
+            var at = s.indexOf('var D=JSON.parse(');
+            if (at < 0) at = s.indexOf('JSON.parse(');       // 兼容轻微的格式差异
+            if (at < 0) return null;
+            var open = s.indexOf('(', at);
+            if (open < 0) return null;
+            var q = open + 1;                                 // 跳过空白，定位字面量起始引号
+            while (q < s.length && /\s/.test(s.charAt(q))) q++;
+            if (s.charAt(q) !== '"') return null;
+            var i = q + 1, end = -1;
+            while (i < s.length) {                            // 逐字符找真正的收尾引号
+                var c = s.charAt(i);
+                if (c === '\\') { i += 2; continue; }          // 跳过转义序列
+                if (c === '"') { end = i; break; }
+                i++;
+            }
+            if (end < 0) return null;
+            var inner = JSON.parse(s.slice(q, end + 1));      // ← 第一层：字符串字面量 → 内嵌 JSON 文本
             if (typeof inner !== 'string') return null;
-            var obj = JSON.parse(inner);                  // ← 第二层：JSON 文本 → 备份对象
+            var obj = JSON.parse(inner);                      // ← 第二层：JSON 文本 → 备份对象
             return (obj && obj.modules) ? obj : null;
         } catch (e) { console.warn('[backup] HTML 备份解析失败：', e && e.message); return null; }
     }

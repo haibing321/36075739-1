@@ -2027,7 +2027,11 @@ window._updateModelList = function() {
 console.log('%c安监智能辅助系统 · app.js 已加载', 'color:#1a365d;font-weight:bold;');
 
 // ==================== 版本管理 ====================
-const APP_VERSION = 'v4.89'; // 单一版本源：设置面板与关于面板的版本号均在 DOMContentLoaded 时从此注入；发版时只需改此处 + 同步 version.json
+const APP_VERSION = 'v4.90'; // 单一版本源：设置面板与关于面板的版本号均在 DOMContentLoaded 时从此注入；发版时只需改此处 + 同步 version.json
+// ⚠️【2026-12-06 用户实测踩坑·第二次】v4.90 发版时只改了 version.json / sw.js，漏了这里：
+//   关于系统与设置仍显示 v4.89，且 performUpdateCheck 的 verIsNew = compareVersions(远端 v4.90, 本地 v4.89) > 0
+//   恒为 true ⇒ **每次打开都提示「发现新版本」**，点更新也消不掉（SW 更新后本地版本号仍是 v4.89）。
+//   ⇒ 发版脚本/清单必须把 APP_VERSION 与 version.json.version 一起改，二者不相等必然导致"永远有新版本"。
 // ⚠️【2026-10-05 用户实测踩坑】"手机提示发现 v4.15，更新后仍显示 v4.14" —— 就是因为这里没跟着改：
 //   提示更新靠的是 **SW 缓存时间戳**（version.json 的 sw / sw.js 的 CACHE_VERSION），
 //   而界面上显示的版本号读的是**这个常量**。**发版必须同时改三处**：

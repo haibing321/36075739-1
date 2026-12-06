@@ -2172,7 +2172,7 @@
                     <section class="st-sec" data-sec="about">
                         <div class="st-group-title">版本</div>
                         <button id="check-update-btn" onclick="checkForUpdate()" class="st-btn">
-                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.89</span></span>
+                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.90</span></span>
                             <span id="check-update-arrow" class="st-btn-arrow">点击检查 →</span>
                         </button>
                         <div id="update-status" class="st-hint"></div>
@@ -2199,7 +2199,7 @@
                 <img src="icons/icon-192.png" alt="" width="36" height="36" style="flex-shrink:0;display:block;border-radius:9px;">
                 <div style="flex:1;min-width:0;">
                     <div style="font-weight:700;font-size:1.02rem;color:var(--primary);letter-spacing:.4px;">安监智能辅助系统</div>
-                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.89</span></div>
+                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.90</span></div>
                 </div>
                 <button onclick="var p=document.getElementById('about-panel');p.style.display='none';" class="btn-close" style="font-size:1.4rem;">✕</button>
             </div>
@@ -2280,21 +2280,21 @@
             <div style="margin-bottom:12px;">
                 <div style="font-weight:600;font-size:0.85rem;color:var(--primary);margin-bottom:6px;display:flex;align-items:center;gap:6px;">
                     <span>🆕</span>
-                    <span>v4.89 近期更新</span>
+                    <span>v4.90 近期更新</span>
                 </div>
                 <!-- 【2026-10-19 重排】条目与说明文字按原文恢复（不删细节），只把图标列等宽对齐，
                      让三条的正文左端落在同一条竖线上。 -->
                 <div style="display:flex;flex-direction:column;gap:6px;font-size:0.78rem;text-align:left;color:var(--text-secondary);line-height:1.7;">
                     <!-- 图标列用固定宽 1.2em 的 flex 子项对齐（不用 grid：A㉝ 按 div[style*="align-items:flex-start"] 统计条目数） -->
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🏢</span><span><b>覆盖情况的检查条数可以点开看具体问题</b>：在「分组统计 → 覆盖情况」里点单位、车间/科室或班组的条数，弹出该机构本年度的检查记录清单（按时间倒序，含日期、性质、类别、问题内容与原始单位写法）；条数为 0 的仍是红字、不可点。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🧩</span><span><b>机构层级识别更贴合现场写法</b>：只有名称末两字是「车间」才算车间，「车间办 / 车间组」按班组统计；三级名称里出现「…车间」时归回二级单位；一条记录用逗号并列多个车间时各自归类，不再串到同一个车间下。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🧮</span><span><b>覆盖统计口径写在界面上了</b>：一条记录同时检查多个班组时，分别计入各自班组各 1 条；车间 / 单位的「共 N 条」按记录去重，不随并列班组数翻倍，避免误读成覆盖条数虚高。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📊</span><span><b>统计面板改成三个并列页签</b>：「数据统计分析 / 覆盖统计 / 月度风险覆盖统计」点谁显示谁，不再纵向堆在一起；「按专业 / 按单位（一级）」仍留在数据统计分析里，关掉再打开会记住上次看的页签。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📅</span><span><b>新增「月度风险覆盖统计」</b>：按风险清单逐条看本月应检查几次、已检查几次、发现了哪些问题，可按当前筛选一键导出；「✨ AI 批量匹配」会按语义把台帐记录对上风险条目，没配模型时自动退回关键词规则匹配。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📱</span><span><b>窄屏按钮不再被裁掉</b>：统计面板与月度风险覆盖里的按钮，窄屏时改为两列均分、标题独占一行，320 像素宽起所有按钮都能完整看到，不用再左右拖动。</span></div>
                 </div>
             </div>
 
             <!-- 归档指针：原文案完整保留（含"如需查阅请联系开发者"），只压成一行细字，
                  不再做成灰底卡片，避免和上面的分组线重复。 -->
-            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.88 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
+            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.89 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
 
             <!-- 底部信息 -->
             <div style="padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:0.72rem;color:#9ca3af;">

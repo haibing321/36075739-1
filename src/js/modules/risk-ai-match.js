@@ -33,7 +33,7 @@
         batchIssues: 25,       // 单批最多送多少条检查记录
         itemFocusChars: 80,    // 风险「检查重点内容」截断长度
         issueChars: 170,       // 检查记录「问题内容」截断长度
-        strong: 0.7,           // ≥ 强匹配：自动勾选并计入统计
+        strong: 0.5,           // ≥ 50%：自动关联并计入统计（2026-12-15 用户口径，边界含 50%）
         weak: 0.4,             // ≥ 弱匹配：列出待人工确认（不计入统计）
         timeoutMs: 25000,      // 单批超时
         maxRetry: 2,           // 总尝试次数（含首次）：仅 5xx/网络重试
@@ -85,14 +85,30 @@
         if (!(mm >= 1 && mm <= 12)) return '';
         return m[1] + '-' + (mm < 10 ? '0' + mm : mm);
     }
+    /* 专业命中判定：支持「一条风险写多个专业」（如"车务、工务、电务…"）——
+       只要其中任一个专业命中就算对得上（与 risk-coverage 的 tradeHitAny 同口径）；
+       原来把整串当一个专业名去 indexOf，永远不命中 ⇒ 多专业风险被误判"专业不符"折减置信度。 */
+    var TRADES8_AI = ['车务', '工务', '电务', '供电', '房建', '通信', '机务', '车辆'];
+    function tradeList(trade) {
+        var s = String(trade || '').trim();
+        if (!s) return [];
+        if (/各专业|全专业|所有专业|全部专业/.test(s)) return TRADES8_AI.slice();
+        var out = [];
+        TRADES8_AI.forEach(function (t) { if (s.indexOf(t) >= 0) out.push(t); });
+        if (!out.length) return [s];
+        return out;
+    }
     function tradeHit(trade, rec) {
-        var t = String(trade || '').trim();
-        if (!t) return true;
+        var ts = tradeList(trade);
+        if (!ts.length) return true;
         var hay = [rec.category, rec.unit, rec.content].join(' ');
-        if (hay.indexOf(t) >= 0) return true;
-        var alias = { '电务': ['信号', '通信'], '工务': ['线路', '桥隧', '路基'], '供电': ['接触网', '变电', '电力'], '车务': ['车站', '运转', '调车'], '机务': ['机车'], '车辆': ['列检'], '客运': ['乘务'], '货运': ['货装', '装卸'] };
-        var al = alias[t] || [];
-        for (var i = 0; i < al.length; i++) { if (hay.indexOf(al[i]) >= 0) return true; }
+        var alias = { '电务': ['信号', '通信'], '工务': ['线路', '桥隧', '路基'], '供电': ['接触网', '变电', '电力'], '车务': ['车站', '运转', '调车'], '机务': ['机车'], '车辆': ['列检', '车辆段'], '客运': ['乘务', '列车长'], '货运': ['货装', '装卸'] };
+        for (var k = 0; k < ts.length; k++) {
+            var t = ts[k];
+            if (hay.indexOf(t) >= 0) return true;
+            var al = alias[t] || [];
+            for (var i = 0; i < al.length; i++) { if (hay.indexOf(al[i]) >= 0) return true; }
+        }
         return false;
     }
 
@@ -241,6 +257,101 @@
         return { ok: mode === 'ai', mode: mode, error: error || '', byItem: {}, pairs: [], stats: { batches: 0, issues: 0, items: 0, hit: 0, strong: 0, weak: 0, ms: 0, cached: false } };
     }
 
+    /* ───────────────────────────────────────────── AI 提关键词（2026-12-15 用户口径）
+       由模型从「风险名称」提关键词（至少 3 个，不够从「检查重点内容」补），
+       提完的词交给本地做关键词匹配 —— 比纯本地词库更贴业务叫法。
+       提示词按用户口径写死三条约束：至少 3 个 / 名称优先不够再补 / 必须原样出现在原文里。 */
+    function kwSysPrompt() {
+        return [
+            '你是铁路安监专业术语助手。任务：为一条「风险」提取检索检查记录用的关键词。',
+            '',
+            '要求：',
+            '1) 关键词是铁路专业名词或设备/作业名称（如“接触网”“绝缘子”“防溜”“道岔”“钢轨”），不要动词短语，不要泛词（安全、管理、检查、问题、作业、情况）；',
+            '2) 至少 3 个，最多 8 个，按重要性排序；',
+            '3) 优先从「风险名称」提；名称里提不够 3 个，再从「检查重点内容」补足；',
+            '4) 每个词必须**原样出现在给出的名称或检查重点内容里**，不许自己造词、不许改写；',
+            '5) 严格只输出 JSON，不要解释、不要 Markdown 代码块。',
+            '',
+            '输出格式：{"kws":["词1","词2","词3"],"from":"name|focus|mixed"}'
+        ].join('\n');
+    }
+    function kwUserPrompt(it) {
+        return [
+            '风险名称：' + (it.name || '-'),
+            '风险类别：' + (it.category || '-'),
+            '专业：' + (it.trade || '-'),
+            '检查重点内容：' + clip(it.focus, CFG.itemFocusChars),
+            '',
+            '请输出 JSON。'
+        ].join('\n');
+    }
+    // 本地校验（防幻觉）：词必须真的出现在原文里；去重、限长、最多 8 个
+    function parseKws(text, it) {
+        var j = window.dsParseJsonLoose ? window.dsParseJsonLoose(text) : null;
+        if (!j) return { ok: false, error: 'parse', kws: [] };
+        var arr = Array.isArray(j) ? j : (j.kws || j.keywords || j.words || []);
+        if (!Array.isArray(arr)) return { ok: false, error: 'parse', kws: [] };
+        var name = String(it.name || ''), focus = String(it.focus || '');
+        var out = [], seen = {};
+        arr.forEach(function (w) {
+            var v = String(w == null ? '' : w).replace(/\s+/g, '').trim();
+            if (v.length < 2 || v.length > 10 || seen[v]) return;
+            if (name.indexOf(v) < 0 && focus.indexOf(v) < 0) return;   // 原文里没有 ⇒ 当作幻觉丢弃
+            seen[v] = 1; out.push(v);
+        });
+        if (!out.length) return { ok: false, error: 'empty', kws: [] };
+        return { ok: true, kws: out.slice(0, 8) };
+    }
+
+    /* ───────────────────────────────────────────── AI 复核（手动触发）
+       对"已经关联到这条风险"的检查记录逐条判「是否同类问题」——
+       这是本地匹配之后的第二道人工可点的校验，不自动执行、不参与计数。 */
+    function vfSysPrompt() {
+        return [
+            '你是铁路安监专业审核员。任务：判断「检查记录」是否属于这条「风险」的同类问题。',
+            '',
+            '判定要求：',
+            '1) 同类 = 说的是这条风险所指的设备/作业上出现的同一类问题（形近、同义、上下位表述都算）；',
+            '2) 只是同一单位、同一专业、同一天，但问题本身无关 → 判「不同类」；',
+            '3) 证据不足、说不清 → 判「不确定」，不要硬判同类；',
+            '4) 严格只输出 JSON，不要解释、不要 Markdown 代码块。',
+            '',
+            '输出格式：{"items":[{"i":记录序号,"same":true|false|null,"c":0到1的小数,"w":"不超过20字的理由"}]}',
+            'same=true 同类 / false 不同类 / null 不确定。'
+        ].join('\n');
+    }
+    function vfUserPrompt(it, recs) {
+        var L = [];
+        L.push('【风险】' + (it.name || '-') + '｜类别:' + (it.category || '-') + '｜专业:' + (it.trade || '-')
+            + '｜检查重点:' + clip(it.focus, CFG.itemFocusChars));
+        L.push('');
+        L.push('【待判定的检查记录】编号从 i0 开始：');
+        recs.forEach(function (r, i) {
+            L.push('i' + i + '｜' + clip(r.datetime, 16) + '｜单位:' + clip(r.unit, 40) + '｜问题:' + clip(r.content, CFG.issueChars));
+        });
+        L.push('');
+        L.push('请逐条判定并输出 JSON。');
+        return L.join('\n');
+    }
+    function parseVerify(text, recs) {
+        var j = window.dsParseJsonLoose ? window.dsParseJsonLoose(text) : null;
+        if (!j) return { ok: false, error: 'parse', list: [] };
+        var arr = Array.isArray(j) ? j : (j.items || j.verify || j.result || []);
+        if (!Array.isArray(arr)) return { ok: false, error: 'parse', list: [] };
+        var out = [];
+        arr.forEach(function (p) {
+            if (!p) return;
+            var i = parseInt(p.i, 10);
+            if (!(i >= 0 && i < recs.length)) return;                  // 编号越界：丢弃
+            var same = (p.same === true || p.same === 'true') ? true : ((p.same === false || p.same === 'false') ? false : null);
+            var c = parseFloat(p.c);
+            if (!isFinite(c)) c = same === null ? 0.4 : 0.7;
+            c = Math.max(0, Math.min(1, c));
+            out.push({ i: i, key: issueKeyOf(recs[i]), same: same, conf: c, why: clip(p.w || p.why || p.reason, 40) });
+        });
+        return { ok: true, list: out };
+    }
+
     // ────────────────────────────────────────────────── 对外：批量匹配（当月全部风险）
     window.riskAiMatch = {
         CFG: CFG,
@@ -250,6 +361,45 @@
         clearCache: function () {
             _mem = {};
             try { localStorage.removeItem(CACHE_KEY); } catch (e) { }
+        },
+
+        /** AI 提关键词（单条）。返回 { ok, kws, from, error }；调用方负责落库到 risk_items */
+        keywordsForItem: async function (item) {
+            if (!item) return { ok: false, error: 'empty-input', kws: [] };
+            var sig = 'kw#' + hash(String(item.name || '') + '|' + String(item.focus || ''));
+            var hit = cacheGet(sig);
+            if (hit) return { ok: true, kws: hit.kws, from: hit.from, cached: true };
+            if (!available()) return { ok: false, error: hasKey() ? 'offline' : 'no-key', kws: [] };
+            if (_pending) return { ok: false, error: 'busy', kws: [] };
+            _pending = true;
+            try {
+                var r = await callModel(kwSysPrompt(), kwUserPrompt(item));
+                if (!r.ok) return { ok: false, error: r.error, kws: [] };
+                var pr = parseKws(r.text, item);
+                if (!pr.ok) return { ok: false, error: pr.error, kws: [] };
+                var nameHit = 0;
+                pr.kws.forEach(function (w) { if (String(item.name || '').indexOf(w) >= 0) nameHit++; });
+                var from = nameHit === pr.kws.length ? 'name' : (nameHit ? 'mixed' : 'focus');
+                cacheSet(sig, { kws: pr.kws, from: from });
+                return { ok: true, kws: pr.kws, from: from };
+            } finally { _pending = false; }
+        },
+
+        /** AI 复核（**手动触发**）：判断这些已关联记录是否与风险同类问题。
+            返回 { ok, list:[{key,same,conf,why}], at, error }；不自动执行、不参与任何计数。 */
+        verifyPairs: async function (item, recs) {
+            recs = (recs || []).slice(0, 30);
+            if (!item || !recs.length) return { ok: false, error: 'empty-input', list: [] };
+            if (!available()) return { ok: false, error: hasKey() ? 'offline' : 'no-key', list: [] };
+            if (_pending) return { ok: false, error: 'busy', list: [] };
+            _pending = true;
+            try {
+                var r = await callModel(vfSysPrompt(), vfUserPrompt(item, recs));
+                if (!r.ok) return { ok: false, error: r.error, list: [] };
+                var pr = parseVerify(r.text, recs);
+                if (!pr.ok) return { ok: false, error: pr.error, list: [] };
+                return { ok: true, list: pr.list, at: Date.now() };
+            } finally { _pending = false; }
         },
 
         /**
@@ -324,7 +474,7 @@
             return res;
         },
 
-        /** 供 risk-coverage 合并展示：把 AI 配对折算成「强/弱」两档 */
+        /** 供 risk-coverage 合并展示：把 AI 配对折算成「强/弱」两档（≥ 50% 为强，与本地同一门槛） */
         gradeOf: function (conf) {
             if (conf >= CFG.strong) return 'strong';
             if (conf >= CFG.weak) return 'weak';

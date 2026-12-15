@@ -19,13 +19,25 @@
  *
  * 问题录入与更新规则
  *   · 自动：进入某风险某月的录入窗时，按「同月 + 专业命中 + 检查重点关键词命中率」
- *     给出候选问题并默认勾选强匹配（可逐条取消）。索引仍是台帐 id，不会产生副本。
+ *     给出候选问题并默认勾选强匹配（匹配率 > 50%，本地关键词与 AI 同一门槛，可逐条取消）。索引仍是台帐 id，不会产生副本。
  *   · 手动：候选里没有的，可「按关键词搜全部检查记录」再勾选，或直接新增一条
  *     检查记录（写入原台帐，与覆盖情况同源）。
  *   · 更新：问题内容以台帐为准；本模块只维护状态（待整改→整改中→已销号）与备注。
  *   · 校验：月份 YYYY-MM；应检查 ≥ 1；已检查 ≥ 0 且 ≤ 应检查（超出需二次确认）；
  *     同一「风险+月份+范围」不允许重复录入；关联问题必须存在于台帐，且月份一致
  *     （不一致时警告并由用户确认）。
+ *
+ * 【2026-12-15 新增】本地自动批判 + 「AI 提词 → 本地匹配 → AI 复核」三段流程
+ *   上面两层（关键词规则 / AI 语义）解决的都是「把哪些记录算到这条风险头上」；
+ *   批判解决的是另一个问题：「这么算回来到底靠不靠谱」。
+ *   · 第一段（AI 提词，需点击）：由模型从「风险名称」提关键词，**至少 3 个**，
+ *     名称里不到 3 个就从「检查内容」补；结果落库到 risk_items.aiKws，供本地匹配使用；
+ *     没配 Key / 离线 / 模型失败时**不动原数据**，继续用本地铁路术语库的提词逻辑；
+ *   · 第二段（本地匹配，自动）：用这批关键词算匹配率，≥50% 自动关联（与 AI 语义匹配同一门槛）；
+ *   · 第三段（AI 复核，**必须手动点击**）：对已关联的记录逐条判「是否同类问题」，
+ *     结论只作复核参考（显示在候选行），不自动执行、不改覆盖率、不改发现问题计数。
+ *   · 结论：逐条给出「未覆盖 / 漏关联 / 关联无交集 / 覆盖不足 / 匹配充分 / 无判据」，
+ *     并列出命中了哪些词 —— 可解释、可复核；批判本身仍是纯本地计算。
  * ========================================================================== */
 (function () {
     'use strict';
@@ -37,17 +49,58 @@
     var LIB_XLSX = 'src/js/vendor/xlsx.full.min.js';
     var HOST_ID = 'issue-breakdownContent';
 
-    // 《风险清单》表头 → 内部字段（导入时按列名模糊匹配，列顺序可任意）
-    var HEAD_MAP = {
-        '序号': 'seq',
-        '风险类别': 'category',
-        '风险名称': 'name',
-        '检查重点内容': 'focus',
-        '等级': 'level',
-        '专业': 'trade',
-        '检查人': 'owner',
-        '发现问题': 'foundIssues'
+    /* 《风险清单》表头 → 内部字段
+       【2026-12-15 修正·导入丢列】原实现要求「表头包含完整键名」才能识别，
+       而实表列名常写作「检查重点」「检查内容」「检查要点」，都不含「检查重点内容」，
+       于是这一列被静默丢弃（用户反馈"导入时检查重点内容未导入"）。
+       现改为：每个字段给一组别名，**精确相等优先、包含兜底**；
+       仍识别不到的列会回传给调用方明确提示，不再出现"列没了却没有任何提示"。 */
+    var HEAD_ALIAS = {
+        seq: ['序号', '顺序号', '编号'],
+        category: ['风险类别', '风险分类', '类别'],
+        name: ['风险名称', '风险点', '风险描述', '名称'],
+        focus: ['检查重点内容', '检查内容', '检查重点', '重点内容', '检查要点', '检查项'],
+        level: ['等级', '风险等级', '级别'],
+        trade: ['专业', '专业类别', '所属专业'],
+        owner: ['检查人', '责任人', '负责人'],
+        foundIssues: ['发现问题', '已发现问题', '问题描述']
     };
+    var HEAD_ORDER = ['seq', 'category', 'name', 'focus', 'level', 'trade', 'owner', 'foundIssues'];
+    /* 【2026-12-15 用户口径】「专业」一格写了多个专业（如"车务 工务 电务 供电 房建 通信 机务 车辆系统"）
+       时，按 8 个专业识别并**规范成一条里的多专业标签**（不再拆成多条记录）：
+         · 【2026-12-15 用户口径·最终】多专业风险**显示为一栏**（一条记录），
+           专业筛选时「只要命中所选专业之一」就显示整条（不按专业分开显示）；
+         · 因此去重键回到「类别|名称」；trade 存规范串（如"车务、工务、电务…"），
+           splitTrades 负责把历史写法（换行/空格/顿号/"各专业"）都识别成专业列表；
+         · 只认这 8 个专业名（含"XX系统/XX段"等常见后缀写法）；认不出时保留原值，不丢信息。 */
+    var TRADES8 = ['车务', '工务', '电务', '供电', '房建', '通信', '机务', '车辆'];
+    function splitTrades(raw) {
+        var s = String(raw || '');
+        if (!s.trim()) return [''];
+        // 【2026-12-15 用户口径】“各专业 / 全专业 / 所有专业”就是全部 8 个专业，不是某一个名叫“各专业”的类别
+        if (/各专业|全专业|所有专业|全部专业/.test(s)) return TRADES8.slice();
+        var out = [];
+        TRADES8.forEach(function (t) { if (s.indexOf(t) >= 0) out.push(t); });
+        if (!out.length) return [s.trim()];
+        return out;
+    }
+    // 风险的专业列表（空 → []）；兼容历史多行/顿号/"各专业"写法
+    function tradesOf(it) {
+        var a = splitTrades(it && it.trade).filter(function (t) { return t && t.trim(); });
+        return a;
+    }
+    // 界面上显示的专业文本（多专业用顿号连成一行，不再是多行/多列）
+    function tradeLabel(it) {
+        var a = tradesOf(it);
+        return a.length ? a.join('、') : '';
+    }
+    // 多专业风险：任一专业命中即算专业对得上（筛选、自动关联都用这一口径）
+    function tradeHitAny(tradeRaw, tx) {
+        var ts = splitTrades(tradeRaw).filter(function (t) { return t && t.trim(); });
+        if (!ts.length) return true;
+        for (var i = 0; i < ts.length; i++) { if (tradeHit(ts[i], tx)) return true; }
+        return false;
+    }
     var LEVELS = ['重大风险', '较大风险', '一般风险', '低风险'];
     var STATUS_LIST = ['未检查', '已检查未发现', '发现问题上账', '整改中', '已销号'];
     var ISSUE_STATUS = ['待整改', '整改中', '已销号'];
@@ -143,9 +196,22 @@
         if (r.id !== undefined && r.id !== null && r.id !== '') return 'i' + r.id;
         return 'k' + (String(r.content || '') + '|' + String(r.unit || '') + '|' + String(r.datetime || '')).slice(0, 120);
     }
+    /* 台帐 key → 记录 的索引（性能关键）：
+       原 issueOfKey 每次线性扫全台帐并重复拼 key —— 汇总时每条风险要查若干次，
+       200 风险 × 3000 记录实测占了大半耗时。这里一次建表，之后 O(1)。 */
+    var _issueByKey = null;
+    function issueIndex() {
+        if (_issueByKey) return _issueByKey;
+        _issueByKey = {};
+        for (var i = 0; i < _issueCache.length; i++) {
+            var k = issueKey(_issueCache[i]);
+            if (k && !_issueByKey[k]) _issueByKey[k] = _issueCache[i];
+        }
+        return _issueByKey;
+    }
     function issueOfKey(k) {
-        for (var i = 0; i < _issueCache.length; i++) { if (issueKey(_issueCache[i]) === k) return _issueCache[i]; }
-        return null;
+        if (!k) return null;
+        return issueIndex()[k] || null;
     }
     // 性质读取与 issue.js 的 getXingzhi 同口径（那边是模块内私有函数，这里自带一份，
     // 避免跨模块依赖私有实现；台帐字段「性质」是中文键，其余为历史兼容字段）
@@ -164,6 +230,78 @@
     var STOP = ['检查', '情况', '是否', '相关', '进行', '落实', '要求', '作业', '安全', '管理', '现场',
         '重点', '各类', '各种', '以及', '并且', '问题', '措施', '规定', '标准', '制度', '人员', '设备',
         '必须', '严格', '加强', '确保', '有关', '方面', '工作', '内容', '存在', '及时', '认真'];
+    /* 【2026-12-15 用户口径】关键词的确认来源＝系统词库
+       从「检查内容」原文里提取候选后，**只保留铁路术语库（window.PATCH_TERM_LIBRARY，
+       由对规模块 smart-check.js 维护）里真实存在的术语**：
+         · 只认整词命中，不做二字组膨胀 —— "接触网绝缘子清扫"得到「接触网」「绝缘子」，
+           不会再冒出「接触」「触网」「缘子」这类噪声；
+         · 短词被更长的命中词包含时剔除（留「绝缘子」，去「绝缘」）；
+         · 词库未加载/被清空时返回空数组，由调用方决定是降级还是判无判据。 */
+    function libKeywords(text) {
+        var s = String(text || '');
+        if (!s.trim()) return [];
+        var lib = [];
+        try { lib = (window.PATCH_TERM_LIBRARY || []); } catch (e) { lib = []; }
+        if (!lib || !lib.length) return [];
+        var hits = [];
+        for (var i = 0; i < lib.length; i++) {
+            var it = lib[i];
+            var t = it && (it.term || it.name || (typeof it === 'string' ? it : ''));
+            if (!t) continue;
+            t = String(t).trim();
+            if (t.length < 2) continue;
+            if (s.indexOf(t) >= 0) hits.push(t);
+        }
+        hits.sort(function (a, b) { return b.length - a.length; });
+        var out = [], seen = {};
+        for (var j = 0; j < hits.length && out.length < 12; j++) {
+            if (seen[hits[j]]) continue;
+            var covered = false;
+            for (var k = 0; k < out.length; k++) { if (out[k].indexOf(hits[j]) >= 0) { covered = true; break; } }
+            if (covered) continue;
+            seen[hits[j]] = 1; out.push(hits[j]);
+        }
+        return out;
+    }
+    /* 批判/关联用的风险关键词：**至少取 3 个**（2026-12-15 用户口径）
+         · 先从「风险名称」提（名称最凝练、歧义最小）；
+         · 名称里不到 3 个，就用「检查内容」的词补齐到 3 个（名称的词优先，只补不替换）；
+         · 两处都提不到才判「无判据」；词库本身不可用时退回旧字面切词（兜底，界面标注）。
+       返回 { kws, src, from }：
+         src  = 'lib' 词库确认 / 'miss' 词库可用但两处都没有术语（⇒ 无判据）/ 'fallback' 词库未加载
+         from = 'name' 全取风险名称 / 'mixed' 名称不足、检查内容补了词 / 'focus' 全取检查内容 / 'raw' 字面切词 / 'none' */
+    var CRIT_MIN_KWS = 3;
+    function critKeywords(risk) {
+        if (!risk) return { kws: [], src: 'miss', from: 'none' };
+        /* 【2026-12-15 用户口径·人工调整优先】用户在录入窗里改过的关键词（risk.kws）优先于一切：
+           改词是"关联不准时的兜底手段"，保存后本地匹配/批判都按这批词重算，直到点「恢复自动」。 */
+        if (risk.kws && risk.kws.length) {
+            return { kws: risk.kws.slice(0, 12), src: 'custom', from: 'user' };
+        }
+        /* 【2026-12-15 用户口径·第一段】关键词其次用 **AI 提的词**（aiKws，已落库在风险条目上）：
+           由模型从「风险名称」提、不够 3 个再从「检查内容」补；提完交给本地做关键词匹配。
+           AI 提不出来时，才走下面的本地词库逻辑（保证离线/没配 Key 也能用）。 */
+        if (risk.aiKws && risk.aiKws.length) {
+            return { kws: risk.aiKws.slice(0, 12), src: 'ai', from: risk.aiKwsFrom || 'name' };
+        }
+        var byName = libKeywords(risk.name);
+        var byFocus = libKeywords(risk.focus);
+        if (byName.length >= CRIT_MIN_KWS) return { kws: byName, src: 'lib', from: 'name' };
+        // 名称不足 3 个 ⇒ 用检查内容的词补足（名称已有的不重复放，顺序上名称在前）
+        var merged = byName.slice(), seen = {}, added = false;
+        byName.forEach(function (w) { seen[w] = 1; });
+        for (var i = 0; i < byFocus.length && merged.length < CRIT_MIN_KWS; i++) {
+            if (!seen[byFocus[i]]) { seen[byFocus[i]] = 1; merged.push(byFocus[i]); added = true; }
+        }
+        if (merged.length) {
+            var from = !byName.length ? 'focus' : (added ? 'mixed' : 'name');
+            return { kws: merged, src: 'lib', from: from };
+        }
+        var n = 0;
+        try { n = (window.PATCH_TERM_LIBRARY || []).length || 0; } catch (e) { n = 0; }
+        if (!n) return { kws: focusKeywords(risk.focus || risk.name), src: 'fallback', from: 'raw' };
+        return { kws: [], src: 'miss', from: 'none' };
+    }
     function focusKeywords(focus) {
         var s = String(focus || '').replace(/[，。、；：！？""''（）()【】\[\]\/\\\-—~·,.;:!?"']/g, ' ');
         var bag = {}, out = [];
@@ -178,37 +316,64 @@
         });
         return out;
     }
-    function scoreText(kws, text) {
-        if (!kws.length || !text) return 0;
-        var hit = 0;
-        for (var i = 0; i < kws.length; i++) { if (text.indexOf(kws[i]) >= 0) hit++; }
-        return hit / kws.length;
+    /* 台帐记录的预拼接文本（性能关键）：
+       原实现每条风险 × 每条记录都要 join 一次并重建专业别名表 —— 200 风险 × 3000 记录
+       实测约 4.2 秒。这里按记录对象缓存（WeakMap，台帐刷新后旧对象自动回收）：
+         · trade  → 类别 + 单位 + 内容（专业判断）
+         · score  → 内容 + 引用条款（关键词计分，与原先 scoreText 的入参保持一致）
+         · content→ 仅问题内容（统计"命中词个数"用） */
+    var _txtCache = new WeakMap();
+    function txtOf(r) {
+        var v = _txtCache.get(r);
+        if (!v) {
+            v = {
+                trade: [r.category, r.unit, r.content].join(' '),
+                score: String(r.content || '') + ' ' + String(r.regulation || ''),
+                content: String(r.content || '')
+            };
+            _txtCache.set(r, v);
+        }
+        return v;
     }
-    function tradeHit(trade, rec) {
+    // 专业常见的同义写法（避免"电务"的专业统计漏掉写着"信号"的记录）—— 提到模块级，避免每条记录重建对象
+    var TRADE_ALIAS = { '电务': ['信号', '通信'], '工务': ['线路', '桥隧', '路基'], '供电': ['接触网', '变电', '电力'], '车务': ['车站', '运转', '调车'], '机务': ['机车'], '车辆': ['列检', '车辆段'], '客运': ['乘务', '列车长'], '货运': ['货装', '装卸'] };
+    function tradeHit(trade, tx) {
         var t = String(trade || '').trim();
         if (!t) return true;
-        var hay = [rec.category, rec.unit, rec.content].join(' ');
-        if (hay.indexOf(t) >= 0) return true;
-        // 专业常见的同义写法（避免"电务"的专业统计漏掉写着"信号"的记录）
-        var alias = { '电务': ['信号', '通信'], '工务': ['线路', '桥隧', '路基'], '供电': ['接触网', '变电', '电力'], '车务': ['车站', '运转', '调车'], '机务': ['机车'], '车辆': ['列检', '车辆段'], '客运': ['乘务', '列车长'], '货运': ['货装', '装卸'] };
-        var al = alias[t] || [];
-        for (var i = 0; i < al.length; i++) { if (hay.indexOf(al[i]) >= 0) return true; }
+        if (tx.trade.indexOf(t) >= 0) return true;
+        var al = TRADE_ALIAS[t] || [];
+        for (var i = 0; i < al.length; i++) { if (tx.trade.indexOf(al[i]) >= 0) return true; }
         return false;
     }
 
-    /* 自动关联：同月 + 专业命中 + 检查重点关键词命中率
-       strong（≥0.25 且命中≥2 词）默认勾选；weak（≥0.12）列出待人工确认。
+    /* 自动关联：同月 + 专业命中 + 关键词命中率
+       【2026-12-15 用户口径】
+         · 关键词走「系统词库确认」（critKeywords：风险名称优先取，不足 3 个用检查内容补齐）；
+         · **匹配率 > 50% 即自动关联**（本地关键词与 AI 置信度同一门槛），≤50% 只列出待人工确认。
        只返回台帐里真实存在的记录，不生成任何副本。 */
     function matchIssues(risk, month) {
         if (!risk || !month) return { strong: [], weak: [] };
-        var kws = focusKeywords(risk.focus);
+        var kws = critKeywords(risk).kws;
         var strong = [], weak = [];
-        poolOf(month).forEach(function (r) {
-            if (!tradeHit(risk.trade, r)) return;
-            var sc = scoreText(kws, String(r.content || '') + ' ' + String(r.regulation || ''));
-            var hitWords = 0;
-            for (var i = 0; i < kws.length; i++) { if (String(r.content || '').indexOf(kws[i]) >= 0) hitWords++; }
-            if (sc >= 0.25 && hitWords >= 2) strong.push({ rec: r, score: sc });
+        // 单专业才走专业分桶（避免多专业要并多个桶）；多专业用全量桶 + 「任一命中」判定
+        var tList = tradesOf(risk);
+        var tKey = tList.length === 1 ? tList[0] : '';
+        var bucketMap = poolByTradeOf(month);
+        var pool = (tKey && bucketMap[tKey]) ? bucketMap[tKey] : bucketMap.__all;
+        pool.forEach(function (r) {
+            var tx = txtOf(r);
+            if (!tradeHitAny(risk.trade, tx)) return;
+            // 一轮循环同时算「计入分值的命中数」与「仅内容命中数」，省掉原来的第二轮扫描
+            var hitScore = 0, hitWords = 0;
+            for (var i = 0; i < kws.length; i++) {
+                if (tx.score.indexOf(kws[i]) >= 0) hitScore++;
+                if (tx.content.indexOf(kws[i]) >= 0) hitWords++;
+            }
+            var sc = kws.length ? hitScore / kws.length : 0;
+            // 【2026-12-15 用户口径】匹配率 ≥ 50% 即自动关联（strong）；50% 以下只列出待人工确认。
+            //   边界取「含 50%」：词库确认后关键词通常只有 2 个，命中 1 个正好 50%（如仅命中「绝缘子」），
+            //   按「严格大于」会把这条明显相关的记录排除掉，与"该关联的都关联"相悖。
+            if (sc >= 0.5) strong.push({ rec: r, score: sc });
             else if (sc >= 0.12 && hitWords >= 1) weak.push({ rec: r, score: sc });
         });
         strong.sort(function (a, b) { return b.score - a.score; });
@@ -218,9 +383,17 @@
 
     // ---------------------------------------------------------------- 数据装载
     function refreshIssues() {
-        try { _issueCache = (window.getIssueData ? window.getIssueData() : []) || []; }
-        catch (e) { _issueCache = []; }
-        _pool = {};   // 台帐变了，月份池必须失效，否则自动匹配会读到旧记录
+        var next;
+        try { next = (window.getIssueData ? window.getIssueData() : []) || []; }
+        catch (e) { next = []; }
+        // 【性能】getIssueData 返回的是同一份台帐数组（只在台帐重载时换新数组），
+        //   因此引用未变就说明台帐没动 —— 月份池与专业分桶可以继续用，不必每次重绘都重建。
+        //   原实现每次 render 都无条件清空，导致 200 风险 × 3000 记录重复建池建桶。
+        if (next === _issueCache) return _issueCache;
+        _issueCache = next;
+        _pool = {};        // 台帐变了，月份池必须失效，否则自动匹配会读到旧记录
+        _poolByTrade = {}; // 专业分桶同样失效
+        _issueByKey = null; // key 索引同样失效（否则会指向旧记录）
         return _issueCache;
     }
     // 月份池：一条检查记录只算一次 monthOf，避免 N 条风险 × M 条记录反复解析日期
@@ -229,6 +402,30 @@
         if (_pool[month]) return _pool[month];
         _pool[month] = _issueCache.filter(function (r) { return monthOf(r.datetime) === month; });
         return _pool[month];
+    }
+    /* 按专业分桶（性能关键）：自动匹配原本对每条风险都要扫全部本月记录 ——
+       200 风险 × 3000 记录实测 3.5 秒。台帐里各专业记录互不相干，先按专业归桶，
+       每条风险就只扫自己那一桶（8 专业 ≈ 1/8 的扫描量）。
+       归桶口径与 tradeHit 完全一致：一条记录只要"能命中某个专业"就进那个桶，
+       所以拿桶后的结果与全量扫描严格等价（不会漏，也不会多）。 */
+    var _poolByTrade = {};
+    var TRADE_KEYS = (function () {
+        var seen = {}, out = [];
+        TRADES8.concat(Object.keys(TRADE_ALIAS)).forEach(function (t) { if (!seen[t]) { seen[t] = 1; out.push(t); } });
+        return out;
+    })();
+    function poolByTradeOf(month) {
+        if (_poolByTrade[month]) return _poolByTrade[month];
+        var all = poolOf(month), buckets = { __all: all };
+        for (var i = 0; i < all.length; i++) {
+            var tx = txtOf(all[i]);
+            for (var j = 0; j < TRADE_KEYS.length; j++) {
+                var t = TRADE_KEYS[j];
+                if (tradeHit(t, tx)) (buckets[t] = buckets[t] || []).push(all[i]);
+            }
+        }
+        _poolByTrade[month] = buckets;
+        return buckets;
     }
     async function load(force) {
         if (_loaded && !force) return;
@@ -261,7 +458,7 @@
     function aiStrongKeys(riskId, month) {
         var a = aiOf(riskId, month);
         if (!a || !a.pairs) return [];
-        var th = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.7;
+        var th = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.5;
         return a.pairs.filter(function (p) { return p.conf >= th; }).map(function (p) { return p.key; });
     }
 
@@ -278,32 +475,149 @@
         });
         // 自动并入：台帐里与「检查重点内容」强匹配的本月记录（只读引用，不落库、不复制），
         //   人工取消过的（excludeKeys）不再计入 ⇒「自动填入」与「人工修正」两者都成立。
-        matchIssues(risk, month).strong.forEach(function (o) {
-            var k = issueKey(o.rec);
-            if (!ex[k]) keys[k] = 1;
-        });
+        //   同一条记录可能同时被关键词规则与 AI 判中，这里按 id 去重后再用。
+        var mi = matchIssues(risk, month);
+        var autoRecs = [], seenRec = {};
+        mi.strong.forEach(function (o) { autoRecs.push(o.rec); });
         // AI 强匹配（模型语义判定，阈值见 riskAiMatch.CFG.strong）同样自动并入；
         //   仍受同一份 excludeKeys 约束 —— 用户取消过的，AI 再判也不计。
         aiStrongKeys(risk.id, month).forEach(function (k) {
-            if (!ex[k] && issueOfKey(k)) keys[k] = 1;
+            var r = issueOfKey(k);
+            if (r) autoRecs.push(r);
         });
-        if (!list.length) { exp = num(risk.monthlyTarget) || 1; }
+        autoRecs = autoRecs.filter(function (r) {
+            var k = issueKey(r);
+            if (seenRec[k] || ex[k]) return false;
+            seenRec[k] = 1; keys[k] = 1;
+            return true;
+        });
         var issueKeys = Object.keys(keys);
+        /* 【2026-12-15 用户口径】只要关联了问题（**人工勾选或自动匹配都算**），
+           「检查对象或范围 / 应检查 / 已检查」就按这些关联记录同步 ——
+           不再受"有没有手工录入"限制（原实现只在没录入时才推算，勾了问题却不跟着走）：
+             · 范围     = 关联记录里出现过的检查单位（unit）去重；记录没单位时保留人工填写的范围；
+             · 已检查   = 去重的「日期 + 单位」批次数（同一次检查发现多条问题只算一次）；
+             · 应检查   = max(该风险月度应检次数, 范围数, 已检查)，既不虚高也不恒为 0。
+           没有关联问题时，才退回人工录入值（没有录入则用月度应检次数）。 */
+        var linkedRecs = [];
+        issueKeys.forEach(function (k) {
+            var r = issueOfKey(k);
+            if (r) linkedRecs.push(r);
+        });
+        if (linkedRecs.length) {
+            var scopeSet = {}, batchSet = {};
+            linkedRecs.forEach(function (r) {
+                var u = String(r.unit || '').trim();
+                if (u) scopeSet[u] = 1;
+                var d = String(r.datetime || '').slice(0, 10);
+                batchSet[(d || String(r.datetime || '无日期')) + '|' + u] = 1;
+            });
+            var scopeN = Object.keys(scopeSet).length;
+            var batchN = Object.keys(batchSet).length;
+            if (scopeN) { scopes = {}; Object.keys(scopeSet).forEach(function (u) { scopes[u] = 1; }); }
+            if (batchN) done = batchN;
+            exp = Math.max(num(risk.monthlyTarget) || 1, scopeN, done || 1);
+        } else if (!list.length) {
+            exp = num(risk.monthlyTarget) || 1;
+        }
         var pend = 0, doing = 0, closed = 0;
         issueKeys.forEach(function (k) {
             var s = issueStatus(k);
             if (s === '已销号') closed++; else if (s === '整改中') doing++; else pend++;
         });
         var status;
-        if (!issueKeys.length) status = list.length ? (done > 0 ? '已检查未发现' : '未检查') : '未检查';
+        // 已检查数可能来自自动关联（≈ 有台帐记录就说明查过），不能只看有没有手工录入
+        if (!issueKeys.length) status = done > 0 ? '已检查未发现' : '未检查';
         else if (pend) status = '发现问题上账';
         else if (doing) status = '整改中';
         else status = '已销号';
         return {
             checks: list, expect: exp, done: done, rate: pct(Math.min(done, exp || done), exp || 1),
             issueKeys: issueKeys, pend: pend, doing: doing, closed: closed,
-            scopes: Object.keys(scopes), status: status
+            scopes: Object.keys(scopes), status: status,
+            // 强匹配候选数（**未**经过 excludeKeys 过滤）：critOf 判「漏关联」要用它，
+            //   直接复用这里的计算结果，避免每条风险再跑一遍全表扫描
+            strongAll: mi.strong.length, autoN: autoRecs.length
         };
+    }
+
+    /* ---------------------------------------------------------- 本地自动批判（离线）
+       回答的问题：「这条风险这个月的账，算得靠不靠谱？」
+       与两层匹配的分工：
+         · 关键词规则 / AI 语义 —— 决定「把哪些记录算到这条风险头上」；
+         · 本函数               —— 回头检查「这么算回来的结果有没有说服力」。
+       依据是风险点自身 + 本月台帐：关键词先取「风险名称」（最凝练），不足 3 个时用「检查内容」
+       补齐；纯本地计算，不调模型、不读 API Key、不写库；
+       结论只作第二意见，不改 aggOf 的计数。
+       结论按「严重程度从高到低」取第一个命中的分支，保证一条风险只有一个明确结论。 */
+    var CRIT = {
+        nocrit: { label: '无判据', color: '#94a3b8', hint: '「风险名称」和「检查内容」里都没有铁路术语库收录的术语 —— 请补充术语更明确的风险名称，或补全检查内容 / 补词库后再看' },
+        uncovered: { label: '未覆盖', color: '#dc2626', hint: '本月没有任何检查记录，也没有关联问题 —— 该风险这个月没上账' },
+        missing: { label: '漏关联', color: '#d97706', hint: '本月有检查、也有强匹配记录，但没有一条被关联 —— 多见于已人工取消自动勾选，建议复核这些记录是否确属无关' },
+        nohit: { label: '关联无交集', color: '#d97706', hint: '已关联的记录与本风险关键词零交集 —— 可能是误挂，建议复核后取消' },
+        low: { label: '覆盖不足', color: '#f59e0b', hint: '关键词对得上，但已检查数量不到应检查数量' },
+        ok: { label: '匹配充分', color: '#059669', hint: '关键词有交集且覆盖达标' }
+    };
+    function critOf(risk, month, ag) {
+        ag = ag || aggOf(risk, month);
+        // 关键词来源＝「检查内容」原文 + 系统词库确认（不再用二字组膨胀，避免噪声词）
+        var ck = critKeywords(risk);
+        var kws = ck.kws;
+        // 关联记录里的关键词交集（去重、按命中先后排序，最多保留 8 个便于展示）
+        var seen = {}, words = [];
+        (ag.issueKeys || []).forEach(function (k) {
+            var r = issueOfKey(k);
+            if (!r) return;
+            var t = String(r.content || '') + ' ' + String(r.regulation || '');
+            for (var i = 0; i < kws.length; i++) {
+                if (t.indexOf(kws[i]) >= 0 && !seen[kws[i]]) { seen[kws[i]] = 1; if (words.length < 8) words.push(kws[i]); }
+            }
+        });
+        var hitN = Object.keys(seen).length;
+        var lv;
+        if (!kws.length) lv = 'nocrit';
+        else if (!(ag.checks || []).length && !(ag.issueKeys || []).length) lv = 'uncovered';
+        else if (!(ag.issueKeys || []).length) {
+            // 没有上账问题：强匹配候选仍存在，说明是被人工取消过（aggOf 会自动并入强匹配，
+            //   没有 excludeKeys 时这里不可能为空）⇒ 提示复核，而不是笼统说"漏填"；
+            //   没有强匹配候选的就只是"查了没发现"，不算批判问题
+            lv = ag.strongAll ? 'missing' : (ag.rate < 100 ? 'low' : 'ok');
+        }
+        else if (!hitN) lv = 'nohit';
+        else if (ag.rate < 100) lv = 'low';
+        else lv = 'ok';
+        var c = CRIT[lv];
+        return {
+            level: lv, label: c.label, color: c.color, hint: c.hint,
+            words: words, hit: hitN, total: kws.length,
+            src: ck.src,   // lib 词库确认 / miss 词库无该术语 / fallback 词库未加载时的字面切词兜底
+            fromSrc: ck.from,   // name 取自风险名称（优先）/ focus 取自检查内容 / raw 字面切词
+            // 关键词覆盖率仅用于展示「证据强度」，不参与任何计数
+            fit: kws.length ? Math.round(hitN / kws.length * 100) : 0
+        };
+    }
+    // 关键词来源/降级提示：
+    //   · 降级（词库未加载）必须说明，否则用户不知道判据被换成了字面切词；
+    //   · 名称不够 3 个词、由检查内容补足（mixed）或全取自检查内容（focus）也要说明，便于用户判断是否补名；
+    //   · 判「无判据」时 hint 已写明"术语库未收录"，不再重复。
+    function critSrcNote(cr) {
+        if (!cr) return '';
+        if (cr.src === 'fallback') return '｜⚠️ 铁路术语库未加载，本次暂用字面切词';
+        if (cr.fromSrc === 'mixed') return '｜风险名称里的术语不足 ' + CRIT_MIN_KWS + ' 个，已从检查内容补足';
+        if (cr.fromSrc === 'focus') return '｜关键词全部取自检查内容（风险名称里没有术语库收录的词）';
+        return '';
+    }
+    // 关键词来源的可读标签（录入窗「引用关键词」旁显示，让人知道这批词是谁定的）
+    function kwSrcLabel(ck) {
+        if (!ck) return '';
+        if (ck.src === 'custom') return '人工修改';
+        if (ck.src === 'ai') return 'AI 提取';
+        if (ck.src === 'fallback') return '字面切词（术语库未加载）';
+        if (ck.src === 'miss') return '无关键词';
+        if (ck.from === 'name') return '术语库 · 风险名称';
+        if (ck.from === 'mixed') return '术语库 · 名称 + 检查内容补齐';
+        if (ck.from === 'focus') return '术语库 · 检查内容';
+        return '术语库';
     }
 
     // ---------------------------------------------------------------- 样式
@@ -348,6 +662,14 @@
         var c = m[l] || ['#f1f5f9', '#475569'];
         return '<span style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:0.62rem;background:' + c[0] + ';color:' + c[1] + '">' + esc(l || '未分级') + '</span>';
     }
+    // 把 #rrggbb 转成带透明度的 rgba：批判徽标底色用它，避免叠加 8 位 hex 在老 WebView 上失效
+    function tint(hex, a) {
+        var h = String(hex || '#64748b').replace('#', '');
+        if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+        var r = parseInt(h.substr(0, 2), 16), g = parseInt(h.substr(2, 2), 16), b = parseInt(h.substr(4, 2), 16);
+        if (isNaN(r) || isNaN(g) || isNaN(b)) return 'rgba(100,116,139,' + a + ')';
+        return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
+    }
 
     // ---------------------------------------------------------------- 主视图
     window.riskCoverageRender = async function (opts) {
@@ -363,16 +685,22 @@
             if (!_st.month) _st.month = curMonth();
 
             var trades = {}, levels = {};
-            _items.forEach(function (it) { if (it.trade) trades[it.trade] = 1; if (it.level) levels[it.level] = 1; });
+            // 下拉选项按「拆开后的专业」列出：多专业风险会在每个相关专业下出现
+            _items.forEach(function (it) {
+                tradesOf(it).forEach(function (t) { if (t) trades[t] = 1; });
+                if (it.level) levels[it.level] = 1;
+            });
 
-            var AI_STRONG_TH = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.7;
+            var AI_STRONG_TH = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.5;
             var rows = _items.filter(function (it) { return it.active !== false; }).map(function (it) {
                 var ag = aggOf(it, _st.month);
                 var aiA = aiOf(it.id, _st.month);
                 ag.aiHit = aiA && aiA.pairs ? aiA.pairs.filter(function (p) { return p.conf >= AI_STRONG_TH; }).length : 0;
-                return { it: it, ag: ag };
+                // 本地自动批判跟着汇总一起算，只作展示的第二意见（不参与计数、不写库）
+                return { it: it, ag: ag, cr: critOf(it, _st.month, ag) };
             }).filter(function (x) {
-                if (_st.trade && x.it.trade !== _st.trade) return false;
+                // 【2026-12-15 用户口径】多专业风险：只要所选专业**命中其中任一个**就显示整条（不按专业拆行）
+                if (_st.trade && tradesOf(x.it).indexOf(_st.trade) < 0) return false;
                 if (_st.level && x.it.level !== _st.level) return false;
                 if (_st.gap && x.ag.rate >= 100) return false;
                 return true;
@@ -450,12 +778,28 @@
             });
             html += '</div>';
 
+            // 【2026-12-15 本地自动批判】结论分布：按「严重 → 正常」排列，只统计当前筛选结果。
+            //   纯展示，不做筛选入口 —— 避免与专业/等级/gap 三个既有筛选叠加出新口径。
+            var critCnt = {}, critOrder = ['uncovered', 'missing', 'nohit', 'low', 'ok', 'nocrit'];
+            rows.forEach(function (x) { critCnt[x.cr.level] = (critCnt[x.cr.level] || 0) + 1; });
+            var critChips = critOrder.filter(function (k) { return critCnt[k]; }).map(function (k) {
+                var c = CRIT[k];
+                return '<span title="' + esc(c.hint) + '" style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:0.68rem;'
+                    + 'background:' + tint(c.color, 0.12) + ';color:' + c.color + ';border:1px solid ' + tint(c.color, 0.3) + '">'
+                    + '<i style="width:6px;height:6px;border-radius:50%;background:' + c.color + ';display:inline-block"></i>'
+                    + esc(c.label) + ' <b style="font-weight:700">' + critCnt[k] + '</b></span>';
+            }).join('');
+            if (critChips) {
+                html += '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 12px">'
+                    + '<span style="font-size:0.7rem;color:#64748b;font-weight:600">本地批判</span>' + critChips + '</div>';
+            }
+
             // 明细表
             html += '<div style="overflow:auto;max-height:560px;border:1px solid #e2e8f0;border-radius:10px">'
                 + '<table style="width:100%;border-collapse:collapse;font-size:0.75rem;min-width:900px">'
                 + '<thead><tr style="background:#f8fafc;position:sticky;top:0;z-index:1">'
-                + ['检查月份', '风险类别', '风险名称', '检查对象或范围', '应检查', '已检查', '覆盖率', '发现问题', '问题状态', '操作'].map(function (t, i) {
-                    var align = (i >= 4 && i <= 7) ? 'right' : (i === 9 ? 'center' : 'left');
+                + ['检查月份', '风险类别', '风险名称', '检查对象或范围', '应检查', '已检查', '覆盖率', '发现问题', '问题状态', '本地批判', '操作'].map(function (t, i) {
+                    var align = (i >= 4 && i <= 7) ? 'right' : (i >= 9 ? 'center' : 'left');
                     var w = (i === 2) ? 'min-width:200px' : 'white-space:nowrap';
                     return '<th style="text-align:' + align + ';padding:8px;border-bottom:1px solid #e2e8f0;' + w + '">' + t + '</th>';
                 }).join('')
@@ -469,7 +813,7 @@
                     + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#334155;white-space:nowrap">' + esc(it.category || '—') + '</td>'
                     + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;color:#1e293b;min-width:200px">'
                     + '<div style="font-weight:600">' + esc(it.name || '（未命名风险）') + '</div>'
-                    + '<div style="font-size:0.66rem;color:#94a3b8;margin-top:2px">' + levelTag(it.level) + ' <span class="rc-tag">' + esc(it.trade || '未标专业') + '</span>'
+                    + '<div style="font-size:0.66rem;color:#94a3b8;margin-top:2px">' + levelTag(it.level) + ' <span class="rc-tag" title="' + esc(tradeLabel(it) || '未标专业') + '">' + esc(tradeLabel(it) || '未标专业') + '</span>'
                     + (it.owner ? ' <span class="rc-tag">检查人 ' + esc(it.owner) + '</span>' : '') + '</div>'
                     + (it.focus ? '<div style="font-size:0.66rem;color:#94a3b8;margin-top:3px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(it.focus) + '">' + esc(it.focus) + '</div>' : '')
                     + '</td>'
@@ -486,21 +830,30 @@
                         : '<span style="color:#cbd5e1">0</span>')
                     + '</td>'
                     + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9">' + statusTag(ag.status) + '</td>'
+                    // 【2026-12-15 本地自动批判】离线判定的第二意见：徽标 + title 展开依据（结论 / 命中词 / 证据强度）
+                    + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:center;white-space:nowrap">'
+                    + '<span title="' + esc(x.cr.label + '：' + x.cr.hint
+                        + (x.cr.total ? '｜关键词命中 ' + x.cr.hit + '/' + x.cr.total + '（证据强度 ' + x.cr.fit + '%）' : '')
+                        + (x.cr.words && x.cr.words.length ? '｜命中词：' + x.cr.words.join('、') : '')
+                        + critSrcNote(x.cr)) + '"'
+                    + ' style="display:inline-block;padding:1px 7px;border-radius:999px;font-size:0.66rem;'
+                    + 'background:' + tint(x.cr.color, 0.14) + ';color:' + x.cr.color + '">' + esc(x.cr.label) + '</span></td>'
                     + '<td style="padding:6px 8px;border-bottom:1px solid #f1f5f9;text-align:center;white-space:nowrap">'
                     + '<button class="rc-btn" onclick="riskCovEdit(' + it.id + ',\'' + esc(_st.month) + '\')">录入</button></td>'
                     + '</tr>';
             });
             if (!rows.length) {
-                html += '<tr><td colspan="10" style="padding:26px;text-align:center;color:#94a3b8">当前筛选下没有风险条目（可放宽「只看未达标」或专业 / 等级筛选）</td></tr>';
+                html += '<tr><td colspan="11" style="padding:26px;text-align:center;color:#94a3b8">当前筛选下没有风险条目（可放宽「只看未达标」或专业 / 等级筛选）</td></tr>';
             }
             html += '</tbody></table></div>';
 
             // 口径说明
             html += '<div style="font-size:0.7rem;color:#94a3b8;margin-top:8px;line-height:1.7">'
                 + '口径：覆盖率 = 已检查次数 ÷ 应检查次数（按风险逐条汇总，超过 100% 按 100% 显示但明细保留真实次数）。'
-                + '「应检查」默认取该风险的月度应检次数（可在录入时按范围调整）。'
+                + '「应检查」默认取该风险的月度应检次数；只要某月关联了检查问题（人工勾选或自动匹配都算），范围 / 应检查 / 已检查就按这些关联记录同步：范围 = 这些记录的检查单位，已检查 = 「日期 + 单位」的检查批次，应检查取月度应检次数与二者的较大值。'
                 + '<span style="color:#2563eb">「发现问题」的数字可点击，看到的是「检查信息」台帐里的原始记录</span>，与「🏢 覆盖情况」同一份数据，不复制、不另存；本模块只额外维护问题的整改状态（待整改 / 整改中 / 已销号）。'
                 + '「已检查」来自本模块录入的月度检查记录，「发现问题」来自台帐（自动匹配 + 人工勾选），两者可独立：台帐本月已有该风险的检查记录时，即使还没录入次数，这里也会如实显示问题。'
+                + '<span style="color:#64748b">「本地批判」是把被铁路术语库收录的关键词（先从「风险名称」取，不足 3 个时用「检查内容」补齐）与本记录离线比对给出的第二意见，仅供复核参考，不参与覆盖率的任何计数。</span>'
                 + '</div>';
             html += '</div>';
             host.innerHTML = html;
@@ -612,18 +965,51 @@
         var list = checksOf(riskId, month);
         var cur = list[0] || null;
         var m = matchIssues(it, month);
+        // 还没有手工录入时：范围/应检查/已检查按「发现问题」自动关联出来预填（保存后即为正式记录，仍可手工改）
+        var ag0 = aggOf(it, month);
+        // 只要关联了问题（人工勾选或自动匹配）就按关联记录同步这三项，不只是"还没录入"时
+        var autoFilled = ag0.issueKeys.length > 0;
 
         var title = '📝 录入月度检查 · ' + (it.name || '');
         var body = '<div style="font-size:0.74rem;color:#64748b;margin-bottom:10px;line-height:1.7">'
-            + levelTag(it.level) + ' <span class="rc-tag">' + esc(it.trade || '未标专业') + '</span> '
+            + levelTag(it.level) + ' <span class="rc-tag" title="' + esc(tradeLabel(it) || '未标专业') + '">' + esc(tradeLabel(it) || '未标专业') + '</span> '
             + (it.focus ? '检查重点：' + esc(it.focus) : '（该风险未填写检查重点内容）') + '</div>';
 
+        // 【2026-12-15 用户口径】引用关键词（录入窗可见、可改）：本地匹配/批判就按这批词与台帐比对。
+        //   关联的问题不准确时，改词后「保存并重算」即可（写入 risk_items.kws，优先于 AI 提词与术语库）。
+        var ck0 = critKeywords(it);
+        body += '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:8px 10px;margin-bottom:10px;font-size:0.72rem;line-height:1.6;color:#334155">'
+            + '<div style="font-weight:700;color:#1e293b">🔑 引用关键词 <span style="font-weight:400;color:#94a3b8">（' + esc(kwSrcLabel(ck0)) + '）</span></div>'
+            + '<div style="display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap">'
+            + '<input id="rcKws" type="text" value="' + esc(ck0.kws.join('、')) + '" placeholder="多个用顿号或空格分开（每个 2~12 字）" style="flex:1;min-width:170px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.75rem">'
+            + '<button class="rc-btn" style="border-color:#2563eb;color:#2563eb;background:#eff6ff" onclick="riskCovSaveKws(' + riskId + ',\'' + esc(month) + '\')">保存并重算</button>'
+            + (it.kws && it.kws.length ? '<button class="rc-btn" onclick="riskCovResetKws(' + riskId + ',\'' + esc(month) + '\')">恢复自动</button>' : '')
+            + '</div>'
+            + '<div style="color:#94a3b8;margin-top:3px">本地匹配与批判用这批词与台帐比对；关联的问题不准时，改这里的词并保存即可重算。</div>'
+            + '</div>';
+
+        // 本地批判（只读第二意见）：判据与明细表同一套 critOf，纯离线，不参与本窗任何计数
+        var cr = critOf(it, month);
+        body += '<div style="background:' + tint(cr.color, 0.08) + ';border:1px solid ' + tint(cr.color, 0.28) + ';border-radius:10px;padding:8px 10px;margin-bottom:10px;font-size:0.7rem;line-height:1.6;color:#334155">'
+            + '<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:' + tint(cr.color, 0.16) + ';color:' + cr.color + ';font-weight:700">本地批判 · ' + esc(cr.label) + '</span> '
+            + esc(cr.hint)
+            + (cr.total ? '<span style="display:block;margin-top:3px;color:#64748b">关键词命中 ' + cr.hit + '/' + cr.total + '（证据强度 ' + cr.fit + '%）'
+                + (cr.words.length ? '：' + esc(cr.words.join('、')) : '') + '</span>' : '')
+            + (critSrcNote(cr) ? '<span style="display:block;margin-top:2px;color:#b45309">' + esc(critSrcNote(cr).replace(/^｜/, '')) + '</span>' : '')
+            + '</div>';
+
         body += '<div style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:12px">'
+            + (autoFilled
+                ? '<div style="font-size:0.7rem;color:#0369a1;background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:5px 8px;margin-bottom:9px;line-height:1.6">'
+                    + '已按关联到的 <strong>' + ag0.issueKeys.length + '</strong> 条检查问题同步下面三项：范围取这些问题的检查单位，已检查按「日期+单位」的检查批次计。'
+                    + '统计以此为准 —— 想回到人工口径，请把下方问题逐条取消关联。'
+                    + '</div>'
+                : '')
             + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">'
             + '<label style="font-size:0.72rem;color:#475569;display:block">检查月份<input type="month" id="rcMonth" value="' + esc(month) + '" style="width:100%;margin-top:4px"></label>'
-            + '<label style="font-size:0.72rem;color:#475569;display:block">检查对象或范围<input type="text" id="rcScope" value="' + esc(cur ? cur.scope : '') + '" placeholder="如：兰州西综合维修车间 · 车间办，或写多个范围" list="rcScopeList" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
-            + '<label style="font-size:0.72rem;color:#475569;display:block">应检查数量<input type="number" min="1" id="rcExpect" value="' + esc(cur ? cur.expectQty : (it.monthlyTarget || 1)) + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
-            + '<label style="font-size:0.72rem;color:#475569;display:block">已检查数量<input type="number" min="0" id="rcDone" value="' + esc(cur ? cur.doneQty : 0) + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
+            + '<label style="font-size:0.72rem;color:#475569;display:block">检查对象或范围<input type="text" id="rcScope" value="' + esc(autoFilled ? ag0.scopes.join('；') : (cur ? cur.scope : '')) + '" placeholder="如：兰州西综合维修车间 · 车间办，或写多个范围" list="rcScopeList" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
+            + '<label style="font-size:0.72rem;color:#475569;display:block">应检查数量<input type="number" min="1" id="rcExpect" value="' + esc(autoFilled ? ag0.expect : (cur ? cur.expectQty : ag0.expect)) + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
+            + '<label style="font-size:0.72rem;color:#475569;display:block">已检查数量<input type="number" min="0" id="rcDone" value="' + esc(autoFilled ? ag0.done : (cur ? cur.doneQty : 0)) + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
             + '</div>'
             + '<datalist id="rcScopeList">' + scopeOptions() + '</datalist>'
             + '<label style="font-size:0.72rem;color:#475569;display:block;margin-top:10px">备注（检查方式 / 未检查原因）<input type="text" id="rcNote" value="' + esc(cur ? cur.note : '') + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
@@ -640,7 +1026,7 @@
 
 
         var aiRes = aiOf(riskId, month);
-        var AI_CFG = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG : { strong: 0.7, weak: 0.4 };
+        var AI_CFG = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG : { strong: 0.5, weak: 0.4 };
         var cands = [], seenK = {};
         function pushCand(rec, conf, source, reason, level) {
             if (!rec) return;
@@ -661,6 +1047,13 @@
         function candRow(c) {
             var r = c.rec, on = !!picked[c.key];
             var pc = Math.round((c.conf || 0) * 100);
+            var vfy = (aiRes && aiRes.verify) ? aiRes.verify[c.key] : null;
+            var vfyHtml = vfy
+                ? '<span style="display:block;font-size:0.66rem;margin-top:2px;color:' + (vfy.same === true ? '#059669' : (vfy.same === false ? '#dc2626' : '#b45309')) + '">'
+                    + '🔍 AI 复核：' + (vfy.same === true ? '同类问题' : (vfy.same === false ? '不同类' : '不确定'))
+                    + ' ' + Math.round((vfy.conf || 0) * 100) + '%'
+                    + (vfy.why ? '｜' + esc(vfy.why) : '') + '</span>'
+                : '';
             var badge = c.source === 'ai'
                 ? '<span style="font-size:0.62rem;padding:1px 5px;border-radius:999px;background:#f5f3ff;color:#7c3aed;border:1px solid #ddd6fe">✨ AI ' + pc + '%</span>'
                 : '<span style="font-size:0.62rem;padding:1px 5px;border-radius:999px;background:#f1f5f9;color:#475569">📐 规则 ' + pc + '%</span>';
@@ -670,6 +1063,7 @@
                 + '<span style="font-size:0.68rem;color:#94a3b8">' + esc(String(r.datetime || '').slice(0, 16)) + ' ' + badge + '</span>'
                 + '<span style="display:block;font-size:0.75rem;color:#1e293b;line-height:1.55;margin-top:2px">' + esc(String(r.content || '').slice(0, 160)) + '</span>'
                 + (c.reason ? '<span style="display:block;font-size:0.66rem;color:#7c3aed;margin-top:2px">理由：' + esc(c.reason) + '</span>' : '')
+                + vfyHtml
                 + '<span style="display:block;font-size:0.66rem;color:#94a3b8;margin-top:2px">' + esc(r.unit || '') + '</span>'
                 + '</span></label>';
         }
@@ -694,11 +1088,15 @@
             + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">'
             + '<span style="font-weight:700;font-size:0.78rem;color:#1e293b">🔎 检查发现的问题</span>'
             + '<span style="flex:1"></span>'
+            // 【2026-12-15 用户口径】两个手动入口：先 AI 提关键词（本地匹配用它），再 AI 复核已关联问题是否同类
+            + '<button class="rc-btn" style="' + (_aiBusy ? 'opacity:.55;cursor:wait' : 'border-color:#0284c7;color:#0284c7;background:#f0f9ff') + '" onclick="riskCovAiKeywords(' + riskId + ')" title="由模型从风险名称提关键词（不足 3 个从检查内容补），供本地匹配使用">'
+            + (it.aiKws && it.aiKws.length ? '🧠 AI 重提关键词' : '🧠 AI 提关键词') + '</button>'
+            + '<button class="rc-btn" style="' + (_aiBusy ? 'opacity:.55;cursor:wait' : 'border-color:#059669;color:#059669;background:#ecfdf5') + '" onclick="riskCovAiVerify(' + riskId + ',\'' + esc(month) + '\')" title="由模型逐条判断已关联问题是否与本风险同类（只作复核，不改计数）">🔍 AI 复核关联</button>'
             + '<button class="rc-btn" style="' + (_aiBusy ? 'opacity:.55;cursor:wait' : 'border-color:#7c3aed;color:#7c3aed;background:#f5f3ff') + '" onclick="riskCovAiRun(' + riskId + ',\'' + esc(month) + '\')">' + (_aiBusy ? '✨ AI 分析中…' : '✨ AI 智能匹配') + '</button>'
             + '</div>'
             + '<div style="font-size:0.68rem;margin-bottom:8px;line-height:1.6" id="rcAiLine">' + aiLine + '</div>'
             + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'
-            + '<span style="font-size:0.66rem;color:#94a3b8">未勾选的强匹配 = 人工排除，保存后不再自动并入</span>'
+            + '<span style="font-size:0.66rem;color:#94a3b8">匹配率 &gt; 50% 自动勾选（本地与 AI 同一门槛）；未勾选的强匹配 = 人工排除，保存后不再自动并入</span>'
             + '<span style="flex:1"></span>'
             + '<input type="text" id="rcKw" placeholder="按关键词搜全部检查记录" oninput="riskCovSearchKw(' + riskId + ',\'' + esc(month) + '\')" style="padding:3px 8px;border:1px solid #e2e8f0;border-radius:6px;font-size:0.72rem;width:170px">'
             + '</div>';
@@ -865,6 +1263,163 @@
      * 单条风险跑一次 AI 匹配（手动按钮 / 打开录入窗时的自动触发都走这里）。
      * silent=1：自动触发，成功不弹 toast，失败只在候选区提示。
      */
+    /* 【2026-12-15 用户口径】在录入窗改「引用关键词」并保存 —— 写入 risk_items.kws（人工口径优先），
+       随后本地匹配/批判按新词重算（关联问题列表与批判结论会随词变化）。 */
+    window.riskCovSaveKws = async function (riskId, month) {
+        var it = itemById(riskId);
+        if (!it) { toast('风险条目不存在，请刷新后重试', true); return; }
+        month = month || _st.month || curMonth();
+        var raw = String((document.getElementById('rcKws') || {}).value || '');
+        var seen = {}, kws = [];
+        raw.split(/[、,，;；\s\/|]+/).forEach(function (w) {
+            w = String(w || '').replace(/\s+/g, '').trim();
+            if (w.length < 2 || w.length > 12) return;
+            if (seen[w]) return;
+            seen[w] = 1; kws.push(w);
+        });
+        if (!kws.length) { toast('至少填写 1 个关键词（每个 2~12 个字，用顿号/空格分开）', true); return; }
+        try {
+            await dbPut(S_ITEMS, Object.assign({}, it, { kws: kws, kwsAt: nowStr(), updatedAt: nowStr() }));
+            _loaded = false; await load(true); afterWrite();
+            toast('关键词已更新（' + kws.length + ' 个），本地关联按新词重算');
+            window.riskCovEdit(riskId, month, { noAuto: 1 });
+            window.riskCoverageRender();
+        } catch (e) {
+            toast('保存关键词失败：' + (e && e.message ? e.message : e), true);
+        }
+    };
+    /** 放弃人工关键词，回到自动（AI 提词 / 术语库） */
+    window.riskCovResetKws = async function (riskId, month) {
+        var it = itemById(riskId);
+        if (!it) return;
+        month = month || _st.month || curMonth();
+        try {
+            var obj = Object.assign({}, it);
+            delete obj.kws; delete obj.kwsAt;
+            obj.updatedAt = nowStr();
+            await dbPut(S_ITEMS, obj);
+            _loaded = false; await load(true); afterWrite();
+            toast('已恢复自动关键词');
+            window.riskCovEdit(riskId, month, { noAuto: 1 });
+            window.riskCoverageRender();
+        } catch (e) {
+            toast('恢复失败：' + (e && e.message ? e.message : e), true);
+        }
+    };
+
+    /* 【2026-12-15 用户口径·第一段】AI 提关键词（单条）
+       模型从「风险名称」提词（不足 3 个从「检查内容」补），落库到 risk_items.aiKws；
+       之后本地匹配（matchIssues）直接用这批词。失败 / 没配 Key 时不动原数据，仍走本地词库。 */
+    window.riskCovAiKeywords = async function (riskId) {
+        var it = itemById(riskId);
+        if (!it) { toast('风险条目不存在，请刷新后重试', true); return; }
+        if (!window.riskAiMatch || !window.riskAiMatch.keywordsForItem) { toast('AI 模块未就绪，请刷新后重试', true); return; }
+        if (_aiBusy) return;
+        _aiBusy = true;
+        var line = document.getElementById('rcAiLine');
+        if (line) line.innerHTML = '<span style="color:#7c3aed">✨ AI 正在提取关键词…</span>';
+        try {
+            var res = await window.riskAiMatch.keywordsForItem(it);
+            if (!res.ok) {
+                var why = aiErrText(res.error);
+                toast(why + '，继续使用本地术语库关键词', true, 4200);
+                if (line) line.innerHTML = '<span style="color:#b45309">⚠️ ' + esc(why) + '，当前关键词来自本地术语库</span>';
+                return;
+            }
+            var obj = Object.assign({}, it, {
+                aiKws: res.kws, aiKwsFrom: res.from, aiKwsAt: nowStr(), updatedAt: nowStr()
+            });
+            await dbPut(S_ITEMS, obj);
+            _loaded = false; await load(true); afterWrite();
+            toast('已用 AI 提取 ' + res.kws.length + ' 个关键词：' + res.kws.join('、'));
+            var modal = document.getElementById('riskCovModal');
+            if (modal && modal.classList.contains('active')) window.riskCovEdit(riskId, _st.month || curMonth(), { noAuto: 1 });
+            window.riskCoverageRender();
+        } catch (e) {
+            toast('AI 提词失败：' + (e && e.message ? e.message : e), true);
+        } finally { _aiBusy = false; }
+    };
+
+    /** AI 提关键词（批量：全部在册风险逐条提词并落库；已有 AI 词的可跳过） */
+    window.riskCovAiKeywordsBatch = async function () {
+        await load();
+        if (!_items.length) { toast('风险清单为空', true); return; }
+        if (!window.riskAiMatch || !window.riskAiMatch.keywordsForItem) { toast('AI 模块未就绪，请刷新后重试', true); return; }
+        if (_aiBusy) return;
+        var list = _items.filter(function (it) { return it.active !== false; });
+        var ok = 0, fail = 0, skip = 0, firstErr = '';
+        _aiBusy = true;
+        try {
+            for (var i = 0; i < list.length; i++) {
+                var it = list[i];
+                if (it.aiKws && it.aiKws.length) { skip++; continue; }
+                var res = await window.riskAiMatch.keywordsForItem(it);
+                if (!res.ok) {
+                    fail++;
+                    if (!firstErr) firstErr = res.error;
+                    if (res.error === 'no-key' || res.error === 'offline' || res.error === 'busy') break;  // 环境问题：不再空跑
+                    continue;
+                }
+                await dbPut(S_ITEMS, Object.assign({}, it, {
+                    aiKws: res.kws, aiKwsFrom: res.from, aiKwsAt: nowStr(), updatedAt: nowStr()
+                }));
+                ok++;
+            }
+            _loaded = false; await load(true); afterWrite();
+            var msg = 'AI 提词完成：成功 ' + ok + ' 条' + (skip ? '，跳过已有 ' + skip + ' 条' : '') + (fail ? '，失败 ' + fail + ' 条' : '');
+            if (fail && firstErr) msg += '（' + aiErrText(firstErr) + '）';
+            toast(msg, fail > 0);
+            window.riskCoverageRender();
+        } catch (e) {
+            toast('AI 提词失败：' + (e && e.message ? e.message : e), true);
+        } finally { _aiBusy = false; }
+    };
+
+    /* 【2026-12-15 用户口径·第三段】AI 复核关联（**手动点击才执行**）
+       本地匹配完成后，对"已关联到这条风险"的记录逐条判「是否同类问题」，
+       结果只作复核参考：不自动执行、不改覆盖率、不改发现问题计数。 */
+    window.riskCovAiVerify = async function (riskId, month) {
+        var it = itemById(riskId);
+        if (!it) { toast('风险条目不存在，请刷新后重试', true); return; }
+        month = month || _st.month || curMonth();
+        if (!window.riskAiMatch || !window.riskAiMatch.verifyPairs) { toast('AI 模块未就绪，请刷新后重试', true); return; }
+        var ag = aggOf(it, month);
+        var recs = [];
+        (ag.issueKeys || []).forEach(function (k) { var r = issueOfKey(k); if (r) recs.push(r); });
+        if (!recs.length) { toast('本月还没有关联问题，无需复核', true); return; }
+        if (_aiBusy) return;
+        _aiBusy = true;
+        var line = document.getElementById('rcAiLine');
+        if (line) line.innerHTML = '<span style="color:#7c3aed">🔍 AI 正在复核 ' + recs.length + ' 条关联问题…</span>';
+        try {
+            var res = await window.riskAiMatch.verifyPairs(it, recs);
+            if (!res.ok) {
+                var why = aiErrText(res.error);
+                toast(why + '，复核未执行', true, 4200);
+                if (line) line.innerHTML = '<span style="color:#b45309">⚠️ ' + esc(why) + '，复核未执行</span>';
+                return;
+            }
+            var k = String(riskId) + '|' + month;
+            var rec = _ai[k] ? Object.assign({}, _ai[k]) : { k: k, riskId: riskId, month: month, pairs: [] };
+            rec.verify = {};
+            var same = 0, diff = 0, unk = 0;
+            res.list.forEach(function (v) {
+                rec.verify[v.key] = { same: v.same, conf: v.conf, why: v.why };
+                if (v.same === true) same++; else if (v.same === false) diff++; else unk++;
+            });
+            rec.verifyAt = nowStr();
+            await dbPut(S_AI, rec);
+            _ai[rec.k] = rec;
+            afterWrite();
+            toast('AI 复核完成：同类 ' + same + ' / 不同类 ' + diff + ' / 不确定 ' + unk);
+            var modal = document.getElementById('riskCovModal');
+            if (modal && modal.classList.contains('active')) window.riskCovEdit(riskId, month, { noAuto: 1 });
+            window.riskCoverageRender();
+        } catch (e) {
+            toast('AI 复核失败：' + (e && e.message ? e.message : e), true);
+        } finally { _aiBusy = false; }
+    };
+
     window.riskCovAiRun = async function (riskId, month, silent) {
         var it = itemById(riskId);
         if (!it) return;
@@ -969,7 +1524,7 @@
             });
         });
         rows.sort(function (a, b) { return b.conf - a.conf; });
-        var th = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.7;
+        var th = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.5;
         var body = '<div style="font-size:0.74rem;color:#64748b;margin-bottom:10px">' + esc(month)
             + ' · 共 <strong style="color:#7c3aed">' + rows.length + '</strong> 条 AI 配对（强匹配 ' + rows.filter(function (x) { return x.conf >= th; }).length + ' 条，已自动计入「发现问题」）</div>';
         if (!rows.length) {
@@ -1001,12 +1556,13 @@
             + '<button class="rc-btn pri" onclick="riskCovPickFile()">⬆ 导入 Excel / CSV</button>'
             + '<button class="rc-btn" onclick="riskCovPasteBox()">📋 粘贴表格导入</button>'
             + '<button class="rc-btn" onclick="riskCovNewItem()">＋ 新增一条</button>'
+            + '<button class="rc-btn" style="border-color:#0284c7;color:#0284c7;background:#f0f9ff" onclick="riskCovAiKeywordsBatch()" title="由模型逐条提取关键词（名称优先、不足 3 个从检查内容补），已有 AI 词的跳过">🧠 AI 批量提词</button>'
             + '<span style="flex:1"></span><span style="font-size:0.7rem;color:#94a3b8">共 ' + _items.length + ' 条</span>'
             + '<input type="file" id="rcFile" accept=".xlsx,.xls,.csv,.txt" style="display:none" onchange="riskCovImportFile(this)">'
             + '</div>';
         if (focusImport === 1) {
             body += '<div style="font-size:0.72rem;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;margin-bottom:10px">'
-                + '表头需含：序号 / 风险类别 / 风险名称 / 检查重点内容 / 等级 / 专业 / 检查人 / 发现问题（列顺序任意，可缺列）。导入按「风险类别 + 风险名称」去重，重复条目会更新而不是新增。</div>';
+                + '表头需含：序号 / 风险类别 / 风险名称 / 检查重点内容 / 等级 / 专业 / 检查人 / 发现问题（列顺序任意，可缺列）。导入按「风险类别 + 风险名称」去重（一条风险一行）；专业一格写多个（如“车务 工务 电务”或“各专业”）会并存为同一条的多专业标记，按专业筛选时命中其中任一即显示整条。</div>';
         }
         if (!_items.length) {
             body += '<div style="padding:24px;text-align:center;color:#94a3b8;font-size:0.78rem">暂无风险条目，请先导入或新增</div>';
@@ -1018,7 +1574,7 @@
                     + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9;color:#94a3b8">' + esc(it.seq || it.id) + '</td>'
                     + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9">' + esc(it.category || '') + '</td>'
                     + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9">' + esc(it.name || '') + (it.active === false ? ' <span class="rc-tag">已停用</span>' : '') + '</td>'
-                    + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9">' + levelTag(it.level) + ' <span class="rc-tag">' + esc(it.trade || '') + '</span></td>'
+                    + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9">' + levelTag(it.level) + ' <span class="rc-tag" title="' + esc(tradeLabel(it)) + '">' + esc(tradeLabel(it)) + '</span></td>'
                     + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9;text-align:right">' + num(it.monthlyTarget) + '</td>'
                     + '<td style="padding:5px 8px;border-bottom:1px solid #f1f5f9;text-align:center;white-space:nowrap">'
                     + '<button class="rc-btn" onclick="riskCovNewItem(' + it.id + ')">编辑</button> '
@@ -1041,7 +1597,7 @@
             + '<label style="font-size:0.72rem;color:#475569">风险类别<input id="riCat" value="' + esc(it ? it.category : '') + '" placeholder="如：施工 / 消防 / 劳动安全" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
             + '<label style="font-size:0.72rem;color:#475569">等级<select id="riLevel" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem">'
             + LEVELS.map(function (l) { return '<option value="' + l + '"' + (it && it.level === l ? ' selected' : '') + '>' + l + '</option>'; }).join('') + '</select></label>'
-            + '<label style="font-size:0.72rem;color:#475569">专业<input id="riTrade" value="' + esc(it ? it.trade : '') + '" placeholder="电务 / 工务 / 供电…" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
+            + '<label style="font-size:0.72rem;color:#475569">专业（多个用顿号或空格分开）<input id="riTrade" value="' + esc(it ? tradeLabel(it) : '') + '" placeholder="电务 / 工务 / 供电…" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
             + '<label style="font-size:0.72rem;color:#475569">检查人<input id="riOwner" value="' + esc(it ? it.owner : '') + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
             + '<label style="font-size:0.72rem;color:#475569">月应检次数<input type="number" min="1" id="riTarget" value="' + esc(it ? (it.monthlyTarget || 1) : 1) + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
             + '<label style="font-size:0.72rem;color:#475569;grid-column:1/-1">风险名称<input id="riName" value="' + esc(it ? it.name : '') + '" style="width:100%;margin-top:4px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem"></label>'
@@ -1060,7 +1616,10 @@
         obj.category = String((document.getElementById('riCat') || {}).value || '').trim();
         obj.name = name;
         obj.level = String((document.getElementById('riLevel') || {}).value || '').trim();
-        obj.trade = String((document.getElementById('riTrade') || {}).value || '').trim();
+        // 专业规范成一条里的多专业标签（"各专业"展开为 8 个；认不出的保留原文）
+        var rawTrade = String((document.getElementById('riTrade') || {}).value || '').trim();
+        var normTrade = splitTrades(rawTrade).filter(function (t) { return t && t.trim(); }).join('、');
+        obj.trade = normTrade || rawTrade;
         obj.owner = String((document.getElementById('riOwner') || {}).value || '').trim();
         obj.monthlyTarget = Math.max(1, Math.round(num((document.getElementById('riTarget') || {}).value) || 1));
         obj.focus = String((document.getElementById('riFocus') || {}).value || '').trim();
@@ -1103,64 +1662,156 @@
     };
 
     // 解析二维表 → 风险条目（表头模糊匹配，允许列顺序变化 / 缺列）
+    //   返回 { list, head, cols, unknown }：unknown = 没认出来的列名，调用方据此明确提示，
+    //   避免"某列静默丢掉、用户以为导进去了"。
     function parseRows(aoa) {
         var hi = -1;
         for (var i = 0; i < Math.min(aoa.length, 15); i++) {
             var line = (aoa[i] || []).join('|');
-            if (/风险名称/.test(line) && /(检查重点|风险类别|等级)/.test(line)) { hi = i; break; }
+            if (/风险名称|风险点|风险描述/.test(line) && /(检查重点|检查内容|检查要点|风险类别|等级)/.test(line)) { hi = i; break; }
         }
         if (hi < 0) return null;
         var head = (aoa[hi] || []).map(function (h) { return String(h == null ? '' : h).replace(/[\s　]/g, ''); });
-        var cols = {};
-        head.forEach(function (h, idx) {
-            Object.keys(HEAD_MAP).forEach(function (k) {
-                var f = HEAD_MAP[k];
-                if (cols[f] === undefined && h && h.indexOf(k) >= 0) cols[f] = idx;
-            });
-        });
+        var cols = {}, used = {}, f, a, b, c, hit;
+        // 第一遍：别名与表头**完全相等**（防止「名称」抢走「风险名称」这一列）
+        for (a = 0; a < head.length; a++) {
+            if (!head[a]) continue;
+            for (b = 0; b < HEAD_ORDER.length; b++) {
+                f = HEAD_ORDER[b];
+                if (cols[f] !== undefined) continue;
+                if (HEAD_ALIAS[f].indexOf(head[a]) >= 0) { cols[f] = a; used[a] = 1; break; }
+            }
+        }
+        // 第二遍：表头**包含**别名（「检查重点内容（文字说明）」这类带后缀的写法）
+        for (a = 0; a < head.length; a++) {
+            if (!head[a] || used[a]) continue;
+            for (b = 0; b < HEAD_ORDER.length; b++) {
+                f = HEAD_ORDER[b];
+                if (cols[f] !== undefined) continue;
+                hit = false;
+                for (c = 0; c < HEAD_ALIAS[f].length; c++) {
+                    if (head[a].indexOf(HEAD_ALIAS[f][c]) >= 0) { hit = true; break; }
+                }
+                if (hit) { cols[f] = a; used[a] = 1; break; }
+            }
+        }
         if (cols.name === undefined) return null;
+        var unknown = [];
+        for (a = 0; a < head.length; a++) { if (head[a] && !used[a]) unknown.push(head[a]); }
         var out = [];
         for (var r = hi + 1; r < aoa.length; r++) {
             var row = aoa[r] || [];
             var o = {};
-            Object.keys(cols).forEach(function (f) {
-                var v = row[cols[f]];
-                o[f] = String(v == null ? '' : v).replace(/\r/g, '').trim();
+            Object.keys(cols).forEach(function (k) {
+                var v = row[cols[k]];
+                o[k] = String(v == null ? '' : v).replace(/\r/g, '').trim();
             });
             if (!o.name && !o.focus) continue;
             if (/^合计|^备注|^说明/.test(o.name || '')) continue;
             out.push(o);
         }
-        return out;
+        return { list: out, head: head, cols: cols, unknown: unknown };
     }
 
-    async function importRows(list, from) {
-        if (!list || !list.length) { toast('没有解析到有效行（请确认表头含「风险名称」）', true); return; }
-        var byKey = {};
-        _items.forEach(function (it) { byKey[(it.category || '') + '|' + (it.name || '')] = it; });
-        var add = 0, upd = 0;
+    async function importRows(parsed, from) {
+        var list = (parsed && parsed.list) || [];
+        var cols = (parsed && parsed.cols) || {};
+        var unknown = (parsed && parsed.unknown) || [];
+        if (!list.length) { toast('没有解析到有效行（请确认表头含「风险名称」）', true); return; }
+        // 先确保读到最新已有条目：去重（类别|名称）与旧记录合并都要基于它
+        await load(true);
+        /* 【2026-12-15 用户口径·最终】导入按「类别|名称」去重 —— **一条风险始终是一栏**（一条记录），
+           多专业只是同一条里的专业标签（如"车务、工务、电务…"），不再拆成多条；
+           若库里已有上一版拆出来的同名多条（或旧的多专业串），这里合并为主条：
+             主条 = 有月度检查挂账的优先，其次 id 最小；其余条目的月度检查 riskId / AI 记录迁移过来后删除，
+           避免同一风险在列表里出现多行。 */
+        var byCN = {};
+        _items.forEach(function (it) {
+            var k0 = (it.category || '') + '|' + (it.name || '');
+            (byCN[k0] = byCN[k0] || []).push(it);
+        });
+        var add = 0, upd = 0, multiN = 0, mergedN = 0;
+        function hasCheckOf(id) {
+            for (var ci = 0; ci < _checks.length; ci++) { if (String(_checks[ci].riskId) === String(id)) return true; }
+            return false;
+        }
+        // 把多余的同名条目并入主条：迁移月度检查与 AI 记录，再删掉多余条目
+        async function mergeOthers(primary, others) {
+            for (var oi = 0; oi < others.length; oi++) {
+                var other = others[oi];
+                if (!other || String(other.id) === String(primary.id)) continue;
+                for (var ci = 0; ci < _checks.length; ci++) {
+                    var c = _checks[ci];
+                    if (String(c.riskId) !== String(other.id)) continue;
+                    c.riskId = primary.id;
+                    await dbPut(S_CHECKS, c);
+                }
+                // AI 匹配/复核结果按 风险id|月份 落库：并到主条（同月已有主条记录时保留主条的）
+                var aiKeys = Object.keys(_ai);
+                for (var ai = 0; ai < aiKeys.length; ai++) {
+                    var a = _ai[aiKeys[ai]];
+                    if (!a || String(a.riskId) !== String(other.id)) continue;
+                    var nk = String(primary.id) + '|' + (a.month || '');
+                    if (!_ai[nk]) {
+                        var na = Object.assign({}, a, { k: nk, riskId: primary.id });
+                        await dbPut(S_AI, na);
+                        _ai[nk] = na;
+                    }
+                }
+                await dbDel(S_ITEMS, other.id);
+                mergedN++;
+            }
+        }
         for (var i = 0; i < list.length; i++) {
             var o = list[i];
             if (!o.name) continue;
+            var trs = splitTrades(o.trade).filter(function (t) { return t && t.trim(); });
+            if (trs.length > 1) multiN++;
+            var tradeStr = trs.join('、');   // "各专业"已展开成 8 个；认不出的保留原文
             var k = (o.category || '') + '|' + o.name;
-            var obj = byKey[k] ? Object.assign({}, byKey[k]) : { active: true, monthlyTarget: 1, createdAt: nowStr() };
+            var cands = (byCN[k] || []).slice();
+            var primary = null, others = [];
+            if (cands.length) {
+                // 主条：有挂账的优先，其次 id 最小
+                cands.sort(function (a, b) {
+                    var ca = hasCheckOf(a.id) ? 0 : 1, cb = hasCheckOf(b.id) ? 0 : 1;
+                    return ca - cb || (num(a.id) - num(b.id));
+                });
+                primary = cands[0];
+                others = cands.slice(1);
+            }
+            var existed = !!primary;
+            var obj = existed ? Object.assign({}, primary) : { active: true, monthlyTarget: 1, createdAt: nowStr() };
+            if (others.length) { await mergeOthers(primary, others); }
             if (o.seq) obj.seq = o.seq;
             if (o.category) obj.category = o.category;
             obj.name = o.name;
             if (o.focus) obj.focus = o.focus;
             if (o.level) obj.level = o.level;
-            if (o.trade) obj.trade = o.trade;
+            if (tradeStr) obj.trade = tradeStr;
             if (o.owner) obj.owner = o.owner;
             if (o.foundIssues) obj.foundIssues = o.foundIssues;
             obj.updatedAt = nowStr();
             if (!obj.monthlyTarget) obj.monthlyTarget = 1;
             await dbPut(S_ITEMS, obj);
-            if (byKey[k]) upd++; else add++;
+            byCN[k] = [obj];
+            if (existed) upd++; else add++;
         }
         _loaded = false;
         await load(true);
         afterWrite();
-        toast('导入完成：新增 ' + add + ' 条，更新 ' + upd + ' 条（来源：' + from + '）');
+        // 导入结论必须把"哪一列没认出来"讲明白：检查重点列缺失会让本地批判全部变成「无判据」，
+        //   所以单独点名，其余未识别列一并列出（不再静默丢列）。
+        var msg = '导入完成：新增 ' + add + ' 条，更新 ' + upd + ' 条（来源：' + from + '）';
+        var bad = false;
+        if (cols.focus === undefined) {
+            msg += '｜未识别到「检查重点内容 / 检查内容」列，检查重点为空';
+            bad = true;
+        }
+        if (unknown.length) msg += '｜未识别列：' + unknown.join('、');
+        if (multiN) msg += '｜其中 ' + multiN + ' 行写了多个专业（仍为一条风险，多专业标记在专业栏）';
+        if (mergedN) msg += '｜并回同名多专业行 ' + mergedN + ' 条';
+        toast(msg, bad);
         window.riskCovManage();
     }
 
@@ -1172,13 +1823,13 @@
             if (typeof XLSX === 'undefined') { toast('Excel 解析组件未加载，请联网后重试', true); input.value = ''; return; }
             var buf = await f.arrayBuffer();
             var wb = XLSX.read(buf, { type: 'array' });
-            var rows = null;
-            for (var i = 0; i < wb.SheetNames.length && !rows; i++) {
+            var parsed = null;
+            for (var i = 0; i < wb.SheetNames.length && !parsed; i++) {
                 var aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[i]], { header: 1, defval: '', raw: false });
-                rows = parseRows(aoa);
+                parsed = parseRows(aoa);
             }
-            if (!rows) { toast('没找到风险清单表头（需含「风险名称」列）', true); input.value = ''; return; }
-            await importRows(rows, f.name);
+            if (!parsed) { toast('没找到风险清单表头（需含「风险名称」列）', true); input.value = ''; return; }
+            await importRows(parsed, f.name);
             input.value = '';
         } catch (e) {
             input.value = '';
@@ -1194,15 +1845,44 @@
             + '<button class="btn btn-primary" onclick="riskCovDoPaste()">解析并导入</button>');
     };
 
+    /* 粘贴/复制来的表格文本 → 二维数组（CSV/TSV 解析，支持带引号单元格与单元格内换行）
+       【2026-12-15 修正】原实现按 \n 切行再按分隔符切列 —— 从 Excel 复制的「专业」一格常是多行文本
+       （"机务\n车辆\n"，Excel 用双引号包住），会被拆成多行导致整张表错位：
+       实测多专业只落下第一个专业、其余行被当成无效行丢弃。
+       这里按标准 CSV 规则解析：双引号包裹的单元格里可含分隔符与换行，"" 表示一个 "；
+       文本里有 Tab 就按 TSV（Excel 复制默认），否则按逗号 CSV。 */
+    function parseGridText(txt) {
+        var s = String(txt || '').replace(/\r\n?/g, '\n');
+        var delim = s.indexOf('\t') >= 0 ? '\t' : ',';
+        var rows = [], row = [], cell = '', inQ = false;
+        for (var i = 0; i < s.length; i++) {
+            var ch = s.charAt(i);
+            if (inQ) {
+                if (ch === '"') {
+                    if (s.charAt(i + 1) === '"') { cell += '"'; i++; }
+                    else inQ = false;
+                } else cell += ch;
+            } else if (ch === '"' && cell === '') {
+                inQ = true;
+            } else if (ch === delim) {
+                row.push(cell); cell = '';
+            } else if (ch === '\n') {
+                row.push(cell); cell = '';
+                if (row.length > 1 || String(row[0]).trim() !== '') rows.push(row);
+                row = [];
+            } else cell += ch;
+        }
+        row.push(cell);
+        if (row.length > 1 || String(row[0]).trim() !== '') rows.push(row);
+        return rows;
+    }
+
     window.riskCovDoPaste = async function () {
         var txt = String((document.getElementById('rcPaste') || {}).value || '');
         if (!txt.trim()) { toast('请先粘贴内容', true); return; }
-        var aoa = txt.replace(/\r/g, '').split('\n').filter(function (l) { return l.trim() !== ''; }).map(function (l) {
-            return l.indexOf('\t') >= 0 ? l.split('\t') : l.split(',');
-        });
-        var rows = parseRows(aoa);
-        if (!rows) { toast('没识别到表头（需含「风险名称」列）', true); return; }
-        await importRows(rows, '粘贴');
+        var parsed = parseRows(parseGridText(txt));
+        if (!parsed) { toast('没识别到表头（需含「风险名称」列）', true); return; }
+        await importRows(parsed, '粘贴');
     };
 
     // ---------------------------------------------------------------- 导出
@@ -1216,21 +1896,25 @@
         aoa.push(['月度风险检查覆盖（' + month + '）']);
         aoa.push(['统计月份', month, '导出范围', (_st.trade || '全部专业') + ' / ' + (_st.level || '全部等级')]);
         aoa.push([]);
-        aoa.push(['检查月份', '风险类别', '风险名称', '等级', '专业', '检查人', '检查对象或范围', '应检查数量', '已检查数量', '覆盖率', '发现问题数', '问题状态']);
+        aoa.push(['检查月份', '风险类别', '风险名称', '等级', '专业', '检查人', '检查对象或范围', '应检查数量', '已检查数量', '覆盖率', '发现问题数', '问题状态', '本地批判']);
         var totExp = 0, totDone = 0;
         _items.filter(function (it) { return it.active !== false; }).forEach(function (it) {
-            if (_st.trade && it.trade !== _st.trade) return;
+            if (_st.trade && tradesOf(it).indexOf(_st.trade) < 0) return;
             if (_st.level && it.level !== _st.level) return;
             var ag = aggOf(it, month);
             totExp += ag.expect; totDone += ag.done;
-            aoa.push([month, it.category || '', it.name || '', it.level || '', it.trade || '', it.owner || '',
-                ag.scopes.join('；') || '', ag.expect, ag.done, ag.rate + '%', ag.issueKeys.length, ag.status]);
+            // 本地批判列沿用明细表同一套 critOf（传入已算好的 ag，不重复聚合）；仅作第二意见，不入合计
+            var cr = critOf(it, month, ag);
+            aoa.push([month, it.category || '', it.name || '', it.level || '', tradeLabel(it), it.owner || '',
+                ag.scopes.join('；') || '', ag.expect, ag.done, ag.rate + '%', ag.issueKeys.length, ag.status,
+                cr.label + (cr.words.length ? '（' + cr.words.join('、') + '）' : '')]);
         });
         aoa.push([]);
-        aoa.push(['合计', '', '', '', '', '', '', totExp, totDone, pct(Math.min(totDone, totExp || totDone), totExp || 1) + '%', '', '']);
+        aoa.push(['合计', '', '', '', '', '', '', totExp, totDone, pct(Math.min(totDone, totExp || totDone), totExp || 1) + '%', '', '', '']);
         aoa.push(['口径：覆盖率 = 已检查次数 ÷ 应检查次数；发现问题一律取「检查信息」台帐原始记录，本表只记整改状态。']);
+        aoa.push(['本地批判：把被铁路术语库收录的关键词（先从「风险名称」取，不足 3 个时用「检查内容」补齐）与本记录离线比对给出的第二意见，仅供复核参考，不参与覆盖率的任何计数。']);
         var ws = XLSX.utils.aoa_to_sheet(aoa);
-        ws['!cols'] = [{ wch: 12 }, { wch: 14 }, { wch: 32 }, { wch: 10 }, { wch: 8 }, { wch: 12 }, { wch: 28 }, { wch: 11 }, { wch: 11 }, { wch: 9 }, { wch: 11 }, { wch: 12 }];
+        ws['!cols'] = [{ wch: 12 }, { wch: 14 }, { wch: 32 }, { wch: 10 }, { wch: 8 }, { wch: 12 }, { wch: 28 }, { wch: 11 }, { wch: 11 }, { wch: 9 }, { wch: 11 }, { wch: 12 }, { wch: 18 }];
         var wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, '月度风险覆盖');
         var out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });

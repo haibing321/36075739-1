@@ -2172,7 +2172,7 @@
                     <section class="st-sec" data-sec="about">
                         <div class="st-group-title">版本</div>
                         <button id="check-update-btn" onclick="checkForUpdate()" class="st-btn">
-                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.91</span></span>
+                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.92</span></span>
                             <span id="check-update-arrow" class="st-btn-arrow">点击检查 →</span>
                         </button>
                         <div id="update-status" class="st-hint"></div>
@@ -2199,7 +2199,7 @@
                 <img src="icons/icon-192.png" alt="" width="36" height="36" style="flex-shrink:0;display:block;border-radius:9px;">
                 <div style="flex:1;min-width:0;">
                     <div style="font-weight:700;font-size:1.02rem;color:var(--primary);letter-spacing:.4px;">安监智能辅助系统</div>
-                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.91</span></div>
+                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.92</span></div>
                 </div>
                 <button onclick="var p=document.getElementById('about-panel');p.style.display='none';" class="btn-close" style="font-size:1.4rem;">✕</button>
             </div>
@@ -2280,21 +2280,22 @@
             <div style="margin-bottom:12px;">
                 <div style="font-weight:600;font-size:0.85rem;color:var(--primary);margin-bottom:6px;display:flex;align-items:center;gap:6px;">
                     <span>🆕</span>
-                    <span>v4.91 近期更新</span>
+                    <span>v4.92 近期更新</span>
                 </div>
                 <!-- 【2026-10-19 重排】条目与说明文字按原文恢复（不删细节），只把图标列等宽对齐，
                      让三条的正文左端落在同一条竖线上。 -->
                 <div style="display:flex;flex-direction:column;gap:6px;font-size:0.78rem;text-align:left;color:var(--text-secondary);line-height:1.7;">
                     <!-- 图标列用固定宽 1.2em 的 flex 子项对齐（不用 grid：A㉝ 按 div[style*="align-items:flex-start"] 统计条目数） -->
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">💾</span><span><b>HTML 备份现在能正常恢复了</b>：设置里「恢复备份」导入 HTML 单文件备份，不再误报「无法从该 HTML 中解析出备份数据」——此前只要数据正文里出现过 <code>);</code>（如里程备注「…11.7km);树屏…」），解析就会在半路截断，整份备份被判为不可用。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📄</span><span><b>导出的 HTML 备份打开就能看数据</b>：修掉备份页面里一处脚本语法错误，此前用浏览器打开导出的 HTML 备份只显示标题、正文一片空白，现在各分区（检查信息/规章制度/日志/电话等）都能正常列出。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🧪</span><span><b>按真实数据验证过</b>：用一份 98MB、含 47478 条检查记录的 HTML 备份实测整库恢复通过（解析约 1 秒、写库约 30 秒），告警正文里的括号与分号原样保留。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📅</span><span><b>月度风险覆盖新增「本地批判」</b>：检查信息 → 月度风险检查覆盖的明细多一列结论（匹配充分 / 覆盖不足 / 关联无交集 / 漏关联 / 未覆盖 / 无判据），点开可看命中的关键词与证据强度；只作复核参考，不改覆盖率与发现问题数。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🔑</span><span><b>录入窗可直接看/改「引用关键词」</b>：关键词优先取风险名称（至少 3 个，不够从检查内容补），也可点「AI 提关键词」「AI 复核关联」（手动触发）；关联的问题不准时改词后保存，本地匹配按新词重算。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📥</span><span><b>风险清单导入更好用</b>：一条风险一栏（多专业与「各专业」都在同一条的「专业」栏），按专业筛选时命中任一专业就显示整条；表头写「检查内容」「检查重点」也能识别；Excel 复制的多行单元格不再错位。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">⚡</span><span><b>打开覆盖统计更快</b>：本月自动关联从逐条扫全台帐改为按专业分桶 + 建索引，200 条风险 × 3000 条台帐实测由约 4.2 秒降到约 0.1 秒；范围 / 应检查 / 已检查随关联到的问题自动同步。</span></div>
                 </div>
             </div>
 
             <!-- 归档指针：原文案完整保留（含"如需查阅请联系开发者"），只压成一行细字，
                  不再做成灰底卡片，避免和上面的分组线重复。 -->
-            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.90 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
+            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.91 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
 
             <!-- 底部信息 -->
             <div style="padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:0.72rem;color:#9ca3af;">

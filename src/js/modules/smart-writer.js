@@ -1465,6 +1465,9 @@
                     selTpl = pool.filter(function(t){ return String(t.id) === String(cur.id); })[0] || null;
                 }
                 window._wrSelectedTemplate = selTpl;
+                // 【2026-12-16 修复】记录"未选模板"的显式意图：原实现 selTpl=null 时 wrGenerate 仍自动检索模板，
+                //   用户选"不使用模板"实际无效。'none' 时生成前清掉自动匹配到的模板。
+                window._wrTemplateMode = selTpl ? 'explicit' : 'none';
                 window._wrSelectedMaterialIds = (window._wrSelectedMaterialIds || []).filter(Boolean);
                 // 修复：确认选择后立即刷新预览区，使已选模板/资料即时显示，不再残留"尚未选择"
                 var _q = (document.getElementById('wr-query-input') || {}).value || '';
@@ -1506,12 +1509,23 @@
                 // 按需加载解析库（只在这批文件真的需要时才联网加载，失败则明确报错，不留半成品）
                 var needXlsx = files.some(function(f) { return /\.(xlsx|xls)$/i.test(f.name); });
                 var needDocx = files.some(function(f) { return /\.docx$/i.test(f.name); });
+                var needPdf  = files.some(function(f) { return /\.pdf$/i.test(f.name); });
                 if (needXlsx && !(await window.requireLib('src/js/vendor/xlsx.full.min.js', { feature: '资料导入', silent: true }))) {
                     return { saved: saved, errors: ['解析组件（Excel）未能联网加载，请联网后重试'], processed: 0, libFail: true };
                 }
                 if (needDocx && !(await window.requireLib('src/js/vendor/mammoth.browser.min.js', { feature: '资料导入', silent: true }))) {
                     return { saved: saved, errors: ['解析组件（Word）未能联网加载，请联网后重试'], processed: 0, libFail: true };
                 }
+                // 【2026-12-16】PDF 原只在 wrParseIntoItem 里检查 pdfjsLib；首次写作页导入 PDF 时
+                //   pdf.js 从未被别处加载过 ⇒ 必然失败。这里按需加载并补 worker 路径。
+                if (needPdf && !(await window.requireLib('src/js/vendor/pdf.min.js', { feature: '资料导入', silent: true }))) {
+                    return { saved: saved, errors: ['解析组件（PDF）未能联网加载，请联网后重试或先转成 txt/docx'], processed: 0, libFail: true };
+                }
+                try {
+                    if (needPdf && typeof pdfjsLib !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
+                        pdfjsLib.GlobalWorkerOptions.workerSrc = 'src/js/vendor/pdf.worker.min.js';
+                    }
+                } catch (e) {}
                 // 【2026-09-21】已入库的「文件名|大小」集合：同一份文件重复导入直接跳过
                 //   （原来一律 append、id 自增 → 同一备份导两次就产生整批重复条目）
                 var _existKeys = {};
@@ -1645,7 +1659,10 @@
             async function wrParseIntoItem(item, file, matType) {
                 {
                     // 根据文件类型解析内容
-                    if (file.name.endsWith('.json')) {
+                    // 【2026-12-16】扩展名统一小写判断：原 .endsWith('.pdf') 对 .PDF/.DOCX 失效，
+                    //   会被预加载了组件却落入"其他文件按文本读取"，导入乱码。
+                    const _ln = String(file.name || '').toLowerCase();
+                    if (_ln.endsWith('.json')) {
                         const text = await file.text();
                         try {
                             const data = JSON.parse(text);
@@ -1660,7 +1677,8 @@
                                 // 【2026-09-21】批量单事务写入（原来逐条 await wrDbPut）
                                 const _matBatch = jsonItems.map(function(ji, _ix) {
                                     const jiTitle = ji.title || ji.name || ji.fileName || file.name + '_' + _ix;
-                                    const jiContent = ji.content || '';
+                                    // 【2026-12-16 修复】旧资料 contentHtml（手册/网页格式）原只认 content ⇒ 导入成空正文
+                                    const jiContent = ji.content || ji.contentHtml || '';
                                     return {
                                         matType:   ji.matType || ji.type || matType, // 优先用自带分类，否则用用户选的
                                         fileName:  ji.fileName || file.name,
@@ -1670,10 +1688,17 @@
                                         content:   String(jiContent).slice(0, 20000),
                                         sheets:    ji.sheets || null,
                                         rowCount:  ji.rowCount || null,
-                                        rawText:   String(jiContent).slice(0, 5000)
+                                        rawText:   String(jiContent).slice(0, 5000),
+                                        // 【2026-12-16】来源元数据随备份/导入保留：原只写上面几个字段，
+                                        //   外部单位/仅作参考/来源 URL 全丢 ⇒ 外部资料失去 300 字硬拦截。
+                                        srcUnit:   ji.srcUnit || '',
+                                        refOnly:   ji.refOnly === true,
+                                        source:    ji.source || '',
+                                        url:       ji.url || ''
                                     };
                                 });
                                 await wrDbPutMany(WR_MAT_STORE, _matBatch);
+                                wrNotifyStoreChanged('materials');
                             }
                             // 同时导入历史报告
                             if (jsonReports && jsonReports.length > 0) {
@@ -1697,6 +1722,7 @@
                                     rptImported++;
                                 }
                                 await wrDbPutMany(WR_RPT_STORE, _rptBatch);
+                                wrNotifyStoreChanged('reports');
                                 console.log('[导入] 历史报告已写入 ' + rptImported + ' 篇（不沿用备份 id，避免覆盖本机同 id 报告）');
                             }
                             if (jsonItems || jsonReports) {
@@ -1711,11 +1737,13 @@
                             item.rawText = text.slice(0, 5000);
                             item.content = text;
                         }
-                    } else if (file.name.endsWith('.txt') || file.name.endsWith('.md') || file.name.endsWith('.csv')) {
-                        const text = await file.text();
+                    } else if (_ln.endsWith('.txt') || _ln.endsWith('.md') || _ln.endsWith('.csv')) {
+                        // 【2026-12-16】自动识别 UTF-8/GBK（Excel 另存的 CSV 常为 GBK），原 file.text() 会整份乱码
+                        const text = (typeof window.dsReadTextFileAutoEnc === 'function')
+                            ? await window.dsReadTextFileAutoEnc(file) : await file.text();
                         item.rawText = text.slice(0, 10000);
                         item.content = text;
-                    } else if (file.name.endsWith('.docx')) {
+                    } else if (_ln.endsWith('.docx')) {
                         // 使用mammoth解析DOCX
                         if (typeof mammoth === 'undefined') {
                             // 【2026-10-05】原来把"[DOCX文件内容暂无法解析]"当**正文**存进资料库 ⇒ 库里出现假正文，
@@ -1736,7 +1764,7 @@
                                 throw new Error('DOCX 解析失败：' + (err.message || '未知错误'));
                             }
                         }
-                    } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
+                    } else if (_ln.endsWith('.xlsx') || _ln.endsWith('.xls')) {
                         // 使用xlsx解析Excel
                         if (typeof XLSX === 'undefined') {
                             // 【2026-10-05】同 DOCX：不再把占位说明当正文入库，改为失败上报
@@ -1752,9 +1780,11 @@
                                     const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
                                     sheets.push({ name: sheetName, rows: jsonData.length });
                                     allText += '【' + sheetName + '】\n';
-                                    jsonData.slice(0, 50).forEach(row => {
-                                        allText += row.join('\t') + '\n';
-                                    });
+                                    // 【2026-12-16 修复】原来只读前 50 行（汇总数字却按全表行数）⇒
+                                    //   超过 50 行的台账/统计表数字整体失真。这里读到 2 万字预算用完为止。
+                                    for (let _ri = 0; _ri < jsonData.length && allText.length < 22000; _ri++) {
+                                        allText += (jsonData[_ri] || []).join('\t') + '\n';
+                                    }
                                     allText += '\n';
                                 });
                                 item.content = allText.slice(0, 20000);
@@ -1767,13 +1797,17 @@
                                 throw new Error('Excel 解析失败：' + (err.message || '未知错误'));
                             }
                         }
-                    } else if (file.name.endsWith('.pdf')) {
+                    } else if (_ln.endsWith('.pdf')) {
                         // 使用 pdf.js 提取 PDF 文字内容
                         if (typeof pdfjsLib === 'undefined') {
                             // 【2026-10-05】同 DOCX/Excel：不再把占位说明当正文入库
                             throw new Error('PDF 解析组件未加载（pdf.js），请联网后重试或先转成 txt/docx 导入');
                         } else {
                             try {
+                                // 解析前补 worker 路径（组件按需加载后原模块顶部的设置已失效）
+                                if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+                                    pdfjsLib.GlobalWorkerOptions.workerSrc = 'src/js/vendor/pdf.worker.min.js';
+                                }
                                 const arrayBuffer = await file.arrayBuffer();
                                 const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
                                 let fullText = '';
@@ -1783,6 +1817,10 @@
                                     const tc = await page.getTextContent();
                                     fullText += tc.items.map(it => it.str).join(' ') + '\n';
                                 }
+                                if (!fullText.trim()) {
+                                    // 【2026-12-16】扫描件/加密件无文字层：拒绝以空正文入库（避免假资料）
+                                    throw new Error('未解析出文字（可能是扫描件/加密件，请先做 OCR 或解密）');
+                                }
                                 item.content = fullText.trim();
                                 item.rawText = fullText.trim().slice(0, 10000);
                             } catch (err) {
@@ -1791,7 +1829,7 @@
                                 throw new Error('PDF 解析失败：' + (err.message || '未知错误') + '（若为扫描件/加密件，请先做 OCR 或解密）');
                             }
                         }
-                    } else if (file.name.endsWith('.doc') && !file.name.endsWith('.docx')) {
+                    } else if (_ln.endsWith('.doc') && !_ln.endsWith('.docx')) {
                         // 【2026-10-05】原来把"不支持 .doc"的提示当**正文**存进库 ⇒ 资料库里出现一条假资料。
                         //   现在明确失败并告知用户怎么办。
                         throw new Error('暂不支持 .doc（旧版 Word 二进制格式），请另存为 .docx 或 .txt 后重新导入');
@@ -1931,8 +1969,15 @@
                         await wrOpenDB();
                         const needXlsx = files.some(f => /\.(xlsx|xls)$/i.test(f.name));
                         const needDocx = files.some(f => /\.docx$/i.test(f.name));
+                        const needPdf  = files.some(f => /\.pdf$/i.test(f.name));
                         if (needXlsx && !(await window.requireLib('src/js/vendor/xlsx.full.min.js', { feature: '报告导入', silent: true }))) throw new Error('解析组件（Excel）未能联网加载，请联网后重试');
                         if (needDocx && !(await window.requireLib('src/js/vendor/mammoth.browser.min.js', { feature: '报告导入', silent: true }))) throw new Error('解析组件（Word）未能联网加载，请联网后重试');
+                        if (needPdf && !(await window.requireLib('src/js/vendor/pdf.min.js', { feature: '报告导入', silent: true }))) throw new Error('解析组件（PDF）未能联网加载，请联网后重试');
+                        try {
+                            if (needPdf && typeof pdfjsLib !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
+                                pdfjsLib.GlobalWorkerOptions.workerSrc = 'src/js/vendor/pdf.worker.min.js';
+                            }
+                        } catch (e) {}
                         for (const file of files) {
                             try {
                                 const item = { matType: 'history', fileName: file.name, title: file.name.replace(/\.[^.]+$/, ''), fileSize: file.size, importAt: Date.now(), content: '', rawText: '' };
@@ -2140,7 +2185,9 @@
                         }
                         return false;
                     });
-                    if (byDate.length) { filtered = byDate; dateHit = true; }
+                    // 【2026-12-16 修复】区间 0 命中时也必须用空集（原实现只在有命中时替换 ⇒
+                    //   写"2026年3月报告"而3月无记录时，静默回退全年数据，把全年数字写进3月报告）。
+                    filtered = byDate; dateHit = byDate.length > 0;
                 }
 
                 // 关键词只用于排序（相关度高的排前面，供"典型问题"取前 N 条），不再做过滤
@@ -2343,7 +2390,9 @@
              */
             function wrUnifiedStats(parsed, issues) {
                 const full = wrSummarizeIssues(issues || []);
-                const real = wrExtractStatsFromIssues(parsed);
+                // 【2026-12-16 修复】传入的 issues 已按日期筛过；统计也必须基于同一批，
+                //   原实现让 wrExtractStatsFromIssues 自己再从全量取数 ⇒ 与 full 两套口径混拼。
+                const real = wrExtractStatsFromIssues(parsed, issues || []);
                 if (!full && !real) return null;
                 const total = real ? real.total : full.total;
                 const catMap = (real && real.catMap) ? real.catMap : (full ? full.catMap : null);
@@ -2373,7 +2422,10 @@
              * 从资料库中检索相关资料（故障报告、文电、通报等）
              */
             async function wrGetLocalMaterials(parsedQuery) {
-                const all = await wrDbGetAll(WR_MAT_STORE);
+                const _allMats = await wrDbGetAll(WR_MAT_STORE);
+                // 【2026-12-16 修复】自动检索资料时排除模板：模板是骨架不是事实材料；
+                //   原实现把模板正文也当"本地资料"注入（手动选择路径已排除，两路不一致）。
+                const all = (_allMats || []).filter(m => m && m.matType !== 'template');
                 if (!all.length) return [];
                 const kws = parsedQuery.keywords;
 
@@ -2454,8 +2506,9 @@
             /**
              * 从检查信息台账中提取实际统计数据（防止AI编造数字）
              */
-            function wrExtractStatsFromIssues(parsedQuery) {
-                const issues = typeof window.getIssueData === 'function' ? window.getIssueData() : [];
+            function wrExtractStatsFromIssues(parsedQuery, issuesOverride) {
+                const issues = Array.isArray(issuesOverride) ? issuesOverride
+                    : (typeof window.getIssueData === 'function' ? window.getIssueData() : []);
                 if (!issues.length || !parsedQuery.dateRange) return null;
                 const { start, end } = parsedQuery.dateRange;
                 // 【v3.76 口径统一】筛选/统计改用 utils.js 的共用实现（与风险研判同一口径，避免两处数字打架）：
@@ -3337,7 +3390,12 @@
                                     title: x.title || ('新增资料' + (i + 1)),
                                     content: x.content || '',
                                     matType: x.matType || 'report',
-                                    fileName: x.fileName || ''
+                                    fileName: x.fileName || '',
+                                    // 【2026-12-16】保留来源元数据：外部/样例资料在提示词里必须继续命中 300 字截断与归属标注
+                                    srcUnit: x.srcUnit || '',
+                                    refOnly: x.refOnly === true,
+                                    source: x.source || '',
+                                    url: x.url || ''
                                 };
                             })
                         };
@@ -3357,6 +3415,8 @@
                     }
                     // 手选模板优先于自动匹配（只选模板未勾资料时同样生效）；补充轮不用模板（结构以底稿为准）
                     if (!modifyMode && window._wrSelectedTemplate) materials.template = window._wrSelectedTemplate;
+                    // 【2026-12-16 修复】用户显式选择"不使用模板" ⇒ 清掉自动匹配到的模板（原实现白选了）
+                    if (!modifyMode && window._wrTemplateMode === 'none') materials.template = null;
                     const parsed = materials.parsed;
                     const template = materials.template;
 
@@ -3786,7 +3846,7 @@
                         actionsDiv.innerHTML = `
                             <button onclick="${(savedId ? "wrCopyText('" + savedId + "')" : "wrCopyFromMemory()")}" style="padding:5px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:#fff;font-size:0.78rem;cursor:pointer;">📋 复制</button>
                             <button onclick="${(savedId ? "wrDownloadText('" + savedId + "')" : "wrDownloadFromMemory()")}" style="padding:5px 10px;background:var(--primary);color:#fff;border:none;border-radius:var(--radius-sm);font-size:0.78rem;cursor:pointer;">📥 下载</button>
-                            ${template && template.templateBuffer ? `<button onclick="wrDownloadDocxFromTemplate()" style="padding:5px 10px;background:var(--primary);color:#fff;border:none;border-radius:var(--radius-sm);font-size:0.78rem;cursor:pointer;">📄 导出DOCX</button>` : ''}
+                            ${template && template.templateBuffer ? `<button onclick="${savedId ? "wrDownloadDocxFromTemplate('" + savedId + "')" : "wrDownloadDocxFromTemplate(null)"}" style="padding:5px 10px;background:var(--primary);color:#fff;border:none;border-radius:var(--radius-sm);font-size:0.78rem;cursor:pointer;">📄 导出DOCX</button>` : ''}
                             <button onclick="wrSpeak('${savedId}')" style="padding:5px 10px;border:1px solid #cbd5e1;border-radius:var(--radius-sm);background:#fff;font-size:0.78rem;cursor:pointer;">🔊 朗读</button>
 
                             <button onclick="wrRegenerate()" style="padding:5px 10px;border:1px solid #cbd5e1;border-radius:var(--radius-sm);background:#fff;font-size:0.78rem;cursor:pointer;">🔄 重新生成</button>
@@ -3978,7 +4038,8 @@
                         const allMats = await wrDbGetAll(WR_MAT_STORE);
                         suppMats = allMats
                             .filter(m => selectedIds.includes(m.id) && m.matType !== 'template')
-                            .map(m => ({ title: m.title || m.fileName || '资料', content: m.content || '', matType: m.matType, fileName: m.fileName }));
+                            .map(m => ({ title: m.title || m.fileName || '资料', content: m.content || '', matType: m.matType, fileName: m.fileName,
+                                srcUnit: m.srcUnit || '', refOnly: m.refOnly === true, source: m.source || '', url: m.url || '' }));
                     } catch (e) { console.warn('[writer] 读取新增资料失败：', e && e.message); }
                 }
 
@@ -4278,8 +4339,17 @@
                 return '安全报告（' + date + '）';
             }
 
+            // 【2026-12-16 修复】写作侧写入收口：报告/资料变更后必须失效知识库与智能体工具缓存，
+            //   否则 knowledge.js 的异步源（内存里已有 list 就不再读库）会长期返回旧报告/旧资料。
+            function wrNotifyStoreChanged(kinds) {
+                try {
+                    if (typeof window.dsInvalidateRagCache === 'function') window.dsInvalidateRagCache(kinds);
+                    else if (typeof window.afterDataWrite === 'function') window.afterDataWrite({ kb: kinds });
+                } catch (e) {}
+            }
             async function wrSaveReport(report) {
                 const saved = await wrDbPut(WR_RPT_STORE, report);
+                wrNotifyStoreChanged('reports');
                 return saved;
             }
             // 【2026-10-01】题目规则对外暴露：套件/harness 可直接验四级优先级（见 wrBuildReportTitle 注释）
@@ -4394,25 +4464,39 @@
                         }
                         if (tpl && tpl.templateBuffer) return tpl.templateBuffer;
                     }
-                    // 兜底：资料库里恰好只有一个带原始字节的模板时直接使用它
-                    const all = await wrDbGetAll(WR_MAT_STORE);
-                    const withBuf = (all || []).filter(m => m && m.templateBuffer);
-                    if (withBuf.length === 1) return withBuf[0].templateBuffer;
+                    // 【2026-12-16 修复】去掉"库里恰好只有一个模板就套上"的兜底：
+                    //   报告明确没用模板（templateId 为空）也会被套上任意版式 —— 宁可按标准排版导出。
                 } catch (e) {
                     console.warn('[wr] 读取模板字节失败：', e && e.message ? e.message : e);
                 }
                 return null;
             }
 
-            window.wrDownloadDocxFromTemplate = async function() {
+            window.wrDownloadDocxFromTemplate = async function(reportId) {
                 const modal = document.getElementById('wr-report-modal');
-                const report = modal && modal._currentReport;
+                // 【2026-12-16 修复】优先用调用方显式传入的报告 id（聊天气泡按钮传本次 savedId）；
+                //   原实现无条件先读弹窗残留的 _currentReport ⇒ 之前查看过旧报告时，导出的是旧报告。
+                let report = null;
+                if (reportId !== undefined && reportId !== null && reportId !== '') {
+                    let _rid = reportId;
+                    if (typeof _rid === 'string' && /^\d+$/.test(_rid)) _rid = Number(_rid);
+                    try { report = await wrDbGet(WR_RPT_STORE, _rid); } catch (e) { report = null; }
+                    if (!report) {
+                        try {
+                            const _reps = await wrDbGetAll(WR_RPT_STORE);
+                            report = (_reps || []).filter(function (x) { return x && String(x.id) === String(reportId); })[0] || null;
+                        } catch (e2) { report = null; }
+                    }
+                }
+                if (!report && (reportId === undefined || reportId === null || reportId === '')) {
+                    report = modal && modal._currentReport;
+                }
                 let content = null, title = '报告', tplBytes = null;
                 if (report) {
                     content = report.content;
                     title = report.title || '报告';
                     tplBytes = await wrResolveTemplateBytes(report);
-                } else if (window._wrCurrentReportContent) {
+                } else if ((reportId === undefined || reportId === null || reportId === '') && window._wrCurrentReportContent) {
                     content = window._wrCurrentReportContent;
                 } else {
                     alert('没有可导出的报告');
@@ -4750,6 +4834,7 @@
             window.wrDeleteReport = async function(id) {
                 if (!confirm('确定删除该历史报告吗？')) return;
                 await wrDbDelete(WR_RPT_STORE, id);
+                wrNotifyStoreChanged('reports');
                 const modal = document.getElementById('wr-report-modal');
                 if (modal._currentReport && modal._currentReport.id === id) modal.style.display = 'none';
                 wrRenderHistory();
@@ -4768,7 +4853,8 @@
                 try { otherReports = (await wrDbGetAll(WR_RPT_STORE)).filter(x => x.id !== r.id); } catch(e) { otherReports = []; }
                 // 统一补充来源（资料 + 其它历史报告），checkbox value 为 suppList 索引
                 const suppList = [];
-                mats.forEach(m => suppList.push({ kind: 'mat', id: m.id, title: (m.title || m.fileName || '资料'), label: (WR_MAT_TYPES[m.matType] || {}).label || m.matType || '其它', content: m.content || '' }));
+                mats.forEach(m => suppList.push({ kind: 'mat', id: m.id, title: (m.title || m.fileName || '资料'), label: (WR_MAT_TYPES[m.matType] || {}).label || m.matType || '其它', content: m.content || '',
+                    srcUnit: m.srcUnit || '', refOnly: m.refOnly === true, source: m.source || '', url: m.url || '', matType: m.matType, fileName: m.fileName || '' }));
                 otherReports.forEach(rp => suppList.push({ kind: 'report', id: rp.id, title: (rp.title || '未命名报告'), label: '历史报告', content: rp.content || '' }));
                 // 【2026-10-25】去掉内层 max-height/overflow：外层正文区已经是滚动容器，避免"套娃滚动"
                 let matHtml = '<div style="display:flex;flex-direction:column;gap:6px;border:1px solid var(--border);border-radius:8px;padding:8px;background:var(--bg);">';
@@ -4827,7 +4913,8 @@
                     var suppMats = cbs.map(function (cb) {
                         var s = suppList[parseInt(cb.value, 10)];
                         if (!s) return null;
-                        return { title: s.title, content: s.content || '', matType: (s.kind === 'report' ? 'report' : 'other') };
+                        return { title: s.title, content: s.content || '', matType: (s.kind === 'report' ? 'report' : (s.matType || 'other')),
+                            fileName: s.fileName || '', srcUnit: s.srcUnit || '', refOnly: s.refOnly === true, source: s.source || '', url: s.url || '' };
                     }).filter(Boolean);
                     if (!instruction && !suppMats.length) { alert('请输入修改要求或勾选补充资料'); return; }
                     modal.remove();
@@ -4869,6 +4956,7 @@
                 if (!reports.length) { alert('暂无历史报告'); return; }
                 if (!confirm('确定清空全部 ' + reports.length + ' 篇历史报告？此操作不可恢复！')) return;
                 await wrDbClear(WR_RPT_STORE);
+                wrNotifyStoreChanged('reports');
                 wrRenderHistory();
                 alert('已清空全部历史报告。');
             };
@@ -5493,6 +5581,7 @@
             window.wrDeleteMaterial = async function(id) {
                 if (!confirm('确定删除该资料吗？')) return;
                 await wrDbDelete(WR_MAT_STORE, id);
+                wrNotifyStoreChanged('materials');
                 wrRenderMaterials();
             };
 
@@ -5504,6 +5593,7 @@
                 if (!all.length) { alert('资料库已为空'); return; }
                 if (!confirm('确定清空全部 ' + all.length + ' 条资料？此操作不可恢复！')) return;
                 await wrDbClear(WR_MAT_STORE);
+                wrNotifyStoreChanged('materials');
                 wrRenderMaterials();
                 alert('资料库已清空。');
             };

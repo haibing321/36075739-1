@@ -174,7 +174,22 @@
       return 'att' + n + '_' + (h >>> 0);
     } catch (e) { return ''; }
   }
-  function _cacheKey(q, ctx) { return _hash(q + '|' + (ctx || '').slice(0, 50) + '|' + _dataSig() + '|' + _attSig()); }
+  // 【2026-12-16 防串答案】缓存键补上“角色 / 数据源 / 联网开关 / 思考档 / 安全等级”这些会改变回答口径的设置：
+  //   原键只有 问题+模块上下文+数据条数+模型 —— 同一问题换角色/关闭联网后仍复读旧答案。
+  function _chatEnvSig() {
+    try {
+      return [
+        localStorage.getItem('ds_role_v1') || '',
+        String(localStorage.getItem('ds_datasource_v1') || '').slice(0, 200),
+        localStorage.getItem('ds_web_search') || '0',
+        localStorage.getItem('ds_thinking') || '',
+        localStorage.getItem('ds_safety_level') || ''
+      ].join('~');
+    } catch (e) { return ''; }
+  }
+  function _cacheKey(q, ctx, attSig) {
+    return _hash(q + '|' + (ctx || '').slice(0, 50) + '|' + _dataSig() + '|' + (attSig != null ? attSig : _attSig()) + '|' + _chatEnvSig());
+  }
   // 启动时从 localStorage 载入未过期项（并回写裁剪，清除已过期项避免存储膨胀）
   function _loadCache() {
     try {
@@ -202,17 +217,21 @@
       localStorage.setItem(_CACHE_KEY, JSON.stringify(obj));
     } catch (e) {}
   }
-  function getCachedAnswer(q, ctx) {
+  function getCachedAnswer(q, ctx, attSig) {
     if (!window.ENABLE_UNIFIED) return null;
-    if (_attSig()) return null;          // 【修复】带附件不读缓存（换图/换附件问同一句不能返回旧答案）
-    const e = _cache.get(_cacheKey(q, ctx));
+    var _as = (attSig != null) ? attSig : _attSig();
+    if (_as) return null;                // 【修复】带附件不读缓存（换图/换附件问同一句不能返回旧答案）
+    const e = _cache.get(_cacheKey(q, ctx, _as));
     if (e && (Date.now() - e.t) < CACHE_TTL) { log('cache hit'); return e.a; }
     return null;
   }
-  function setCachedAnswer(q, ctx, a) {
+  function setCachedAnswer(q, ctx, a, attSig) {
     if (!window.ENABLE_UNIFIED || !a) return;
-    if (_attSig()) return;               // 【修复】带附件的回答不写缓存（附件清理后不会污染纯文本问答）
-    _cache.set(_cacheKey(q, ctx), { a: a, t: Date.now() });
+    var _as = (attSig != null) ? attSig : _attSig();
+    // 【修复】附件指纹必须用**发送前**的快照：发送完成后 doubao.js 会清空 _dsAttachments，
+    //   若在写入时现取会得到空串 ⇒ 带附件的回答被缓存成“无附件答案”，之后纯文本同问会命中它。
+    if (_as) return;
+    _cache.set(_cacheKey(q, ctx, _as), { a: a, t: Date.now() });
     _saveCache();
   }
   /** 主动清空语义缓存（数据导入/清空/编辑后调用；也可在控制台手动执行） */
@@ -726,10 +745,14 @@
       //      写缓存会取到"上一轮的无关回答"挂到命令上，之后执行同一命令直接返回旧答案、模块不再触发；
       //   ② 本轮用工具查过数据的回答 —— 数据可能已变，缓存旧结论还会让用户误以为"没调用工具"。
       const _noCacheIn = /^\s*\//.test(String(question || ''));
-      const cached = _noCacheIn ? null : getCachedAnswer(question, ctx);
+      // 附件指纹在发送前快照（发送后 doubao 会清空 _dsAttachments，现取会得到空串）
+      const _attSnap = _attSig();
+      const cached = _noCacheIn ? null : getCachedAnswer(question, ctx, _attSnap);
       if (cached) {
         _pushUser(question);
         _pushAssistant(cached + '\n\n📌 来自缓存（如需最新可重新提问）');
+        // 【2026-12-16 修复】缓存命中也要落本地历史/会话，否则刷新后这次问答消失
+        try { if (typeof window.dsSaveHistory === 'function') window.dsSaveHistory(); } catch (e) {}
         input.value = '';
         if (input.style) input.style.height = '';
         return;
@@ -737,15 +760,23 @@
 
       // 否则走原有逻辑（含命令路由/子模块/意图识别/流式生成）
       window.__dsLastTurnUsedTools = false;   // 由 doubao 侧在真正执行工具调用时置 true
+      // 【2026-12-16 修复缓存污染】记录发送前历史长度：发送期间可能因"正在生成 / 无 Key / 命令路由 /
+      //   用户停止"提前返回或只留半截 —— 原实现取历史最后一条 assistant，会把**上一轮旧回答**
+      //   当成本轮答案缓存。现在只接受"本轮确实新增、且完整未中止"的助手消息。
+      const _histBefore = (() => { try { const h = (typeof window.getDsHistory === 'function') ? window.getDsHistory() : null; return h ? h.length : 0; } catch (e) { return 0; } })();
       await _origSend.apply(this, arguments);
 
       // 生成完成后缓存答案（跳过错误提示 / 命令 / 用过工具的轮次，避免缓存无效或过期结论）
       try {
-        if (!_noCacheIn && !window.__dsLastTurnUsedTools) {
+        if (!_noCacheIn && !window.__dsLastTurnUsedTools && !_attSnap) {
           const hist = (typeof window.getDsHistory === 'function') ? window.getDsHistory() : [];
-          const last = [].concat(hist).reverse().find(m => m.role === 'assistant');
-          if (last && last.content && !last.content.startsWith('❌')) {
-            setCachedAnswer(question, ctx, last.content);
+          if (hist.length > _histBefore) {
+            const added = [].concat(hist).slice(_histBefore);
+            const last = added.slice().reverse().find(m => m && m.role === 'assistant' && m.content);
+            if (last && last.content && !/^❌/.test(last.content)
+                && !/已手动停止|已停止生成|执行中断|已达单次输出上限|已达输出上限|内容可能不完整/.test(last.content)) {
+              setCachedAnswer(question, ctx, last.content, _attSnap);
+            }
           }
         }
       } catch (e) {}

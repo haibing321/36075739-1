@@ -84,6 +84,7 @@
                     await replaceAllData(dataArray);
                 }
                 dataCache = dataArray;
+                _covOrgMgrCtxCache = null;
                 // 写入成功即视为「已初始化」：此后即便数据为空，也不再自动注入演示数据
                 try { localStorage.setItem(ISSUE_INIT_FLAG, '1'); } catch (e) {}
                 // 显式写入即视为数据已就绪（供后台盯控等外部模块判断可读）
@@ -511,12 +512,32 @@
                 Object.keys(m1).forEach(function (k) { level[k] = 1; });
                 return { level: level, owner: owner };
             }
+            /* 【2026-12-16 性能】机构解析缓存：覆盖统计一次渲染会对同一批台帐重复调用
+               issueSplitOrg 多次（学字典/建车间→段映射/上一年基线/当年累计/单位下拉模型），
+               5000 条记录 × 20 个不同 unit 字符串 = 上万次重复解析。按 unit 原文缓存，
+               台帐数组换新（保存/导入）或机构字典重建时失效。 */
+            var _orgParseCache = {}, _orgParseRef = null, _orgParseKey = '';
+            var _dept2UnitCache = null, _dept2UnitRef = null, _dept2UnitKey = '';
+            function issueOrgCacheSync() {
+                var n = dataCache.length;
+                var key = n + '|' + (n ? ((dataCache[0] && dataCache[0].id) + ':' + (dataCache[n - 1] && dataCache[n - 1].id)) : '');
+                if (_orgParseRef !== dataCache || _orgParseKey !== key) {
+                    _orgParseRef = dataCache;
+                    _orgParseKey = key;
+                    _orgParseCache = {};
+                    _dept2UnitCache = null;
+                    _dept2UnitRef = null;
+                    _dept2UnitKey = '';
+                }
+            }
             function issueOrgDict() {
                 var n = dataCache.length;
                 var key = n + '|' + (n ? ((dataCache[0] && dataCache[0].id) + ':' + (dataCache[n - 1] && dataCache[n - 1].id)) : '');
                 if (!_orgDict || _orgDictKey !== key) {
                     _orgDictKey = key;
                     _orgDict = issueOrgDictBuild();
+                    _orgParseCache = {};
+                    _dept2UnitCache = null;
                 }
                 return _orgDict;
             }
@@ -547,6 +568,9 @@
             function issueSplitOrg(rawUnit) {
                 var raw = String(rawUnit || '').replace(/\s+/g, ' ').trim();
                 if (!raw) return null;
+                issueOrgCacheSync();
+                if (Object.prototype.hasOwnProperty.call(_orgParseCache, raw)) return _orgParseCache[raw];
+                var res = (function () {
                 var byPath = issueSplitOrgByPath(raw);
                 if (byPath) return byPath;
                 var segs = raw.split(DS_ORG_SEP).map(function (s) { return s.trim(); }).filter(Boolean);
@@ -593,10 +617,15 @@
                 // 整串都没有二级（只写了工区）：兜底成"未细分科室/车间"下的一组
                 if (pending.length) { var gp = ensureGroup(''); pending.forEach(function (t) { addTeam(gp, t); }); }
                 return issueMakeOrgGroups(groups, raw);
+                })();
+                _orgParseCache[raw] = res;
+                return res;
             }
             // 「车间/科室 → 段」映射：用于补全只写了车间、没写单位名的行，
             //   避免同一个车间在不同行里被拆成"(未标注单位)"和真实段名两个单位。
             function issueBuildDept2Unit() {
+                issueOrgCacheSync();
+                if (_dept2UnitCache && _dept2UnitRef === dataCache && _dept2UnitKey === _orgParseKey) return _dept2UnitCache;
                 var m = {};
                 dataCache.forEach(function (d) {
                     var p = issueSplitOrg(d.unit);
@@ -607,6 +636,9 @@
                         if (un && g.d && !m[g.d]) m[g.d] = un;
                     });
                 });
+                _dept2UnitCache = m;
+                _dept2UnitRef = dataCache;
+                _dept2UnitKey = _orgParseKey;
                 return m;
             }
             // 二级机构归类：名称里带「车间」的算车间，带「科」或「中心/室/部」的算科室，
@@ -624,19 +656,98 @@
                 var m = String((d && d.datetime) || '').match(/(\d{4})/);
                 return m ? parseInt(m[1], 10) : 0;
             }
+            // 【2026-12-16 用户口径】应覆盖清单（分母）可导入「单位机构」：
+            //   · 未导入 ⇒ 沿用原口径：以上一年度台账里出现过的机构路径为依据；
+            //   · 已导入 ⇒ 以导入的机构清单为依据（当年新出现的机构仍照常列出并标「新增」，不计入分母）；
+            //   · 存储用 localStorage（机构清单是纯配置，量小、随备份走），按路径规范化为 `单位~科室/车间~班组`。
+            var COV_ORG_KEY = 'railway_issue_cov_orgs_v1';
+            function issueCovOrgGet() {
+                try {
+                    var raw = localStorage.getItem(COV_ORG_KEY);
+                    if (!raw) return null;
+                    var o = JSON.parse(raw);
+                    if (!o || !Array.isArray(o.rows) || !o.rows.length) return null;
+                    return o;
+                } catch (e) { return null; }
+            }
+            // 导入的机构清单写入骨架（base=true）：与上一年台账建骨架同一套字段，
+            //   这样后续「当年实检累计 / 覆盖率 / 导出」完全复用同一条计算链路。
+            function issueCovOrgApply(units, dept2unit, unitFilter, entries) {
+                var hit = 0, any = 0;
+                (entries || []).forEach(function (raw) {
+                    var s = String(raw || '').trim();
+                    if (!s) return;
+                    var p = issueSplitOrg(s);
+                    if (!p) {
+                        // 只写了一个单位名（没有科室/车间）：按「未细分科室/车间」挂在单位下
+                        any++;
+                        if (unitFilter && s !== unitFilter) return;
+                        hit++;
+                        var U0 = units[s] || (units[s] = { name: s, depts: {}, base: true });
+                        U0.base = true;
+                        var D0 = U0.depts['（未细分科室/车间）'] || (U0.depts['（未细分科室/车间）'] = { name: '（未细分科室/车间）', kind: '', teams: {}, count: 0, base: true });
+                        D0.base = true;
+                        return;
+                    }
+                    var groups = (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d, teams: p.teams }];
+                    groups.forEach(function (g) {
+                        var un = g.u || p.u || dept2unit[g.d] || '（未标注单位）';
+                        any++;
+                        if (unitFilter && un !== unitFilter) return;
+                        hit++;
+                        var U = units[un] || (units[un] = { name: un, depts: {}, base: true });
+                        U.base = true;
+                        var dn = g.d || '（未细分科室/车间）';
+                        var D = U.depts[dn] || (U.depts[dn] = { name: dn, kind: g.d ? issueDeptKind(g.d) : '', teams: {}, count: 0, base: true });
+                        D.base = true;
+                        (g.teams && g.teams.length ? g.teams : []).forEach(function (tn) {
+                            if (!tn) return;
+                            D.teams[tn] = D.teams[tn] || { name: tn, count: 0, base: true };
+                            D.teams[tn].base = true;
+                        });
+                    });
+                });
+                return { hit: hit, any: any };
+            }
             // 建模型：一次遍历上一年（建骨架）+ 一次遍历所选年（累计实检）
             //   一条记录可能解析出**多个组**（逗号并列了多个车间），每组各自落到自己的车间下；
             //   单位条数/记录条数仍按记录去重计数，不随组数翻倍。
             function issueCoverageModel(year, unitFilter) {
-                var baseYear = year - 1, units = {}, baseHit = 0, rows = 0;
+                var baseYear = year - 1, units = {}, baseHit = 0, rows = 0, baseAny = false;
                 // 先学「车间 → 段」映射，补全只写了车间的行（否则同一车间会分裂成两个单位）
                 var dept2unit = issueBuildDept2Unit();
                 var groupsOf = function (p) { return (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d, teams: p.teams }]; };
                 var resolveUnit = function (g, p) { return g.u || p.u || dept2unit[g.d] || '（未标注单位）'; };
-                dataCache.forEach(function (d) {
+                // 应覆盖清单来源：已导入机构清单优先；未导入（或导入内容解析后为空）走「上一年台账」
+                var orgList = issueCovOrgGet();
+                var baseSource = orgList ? 'import' : 'ledger';
+                if (orgList) {
+                    // 【2026-12-16 修复】是否回退台账按「整份清单有没有有效条目」判断（any），
+                    //   不是按"当前单位筛选命中数"（hit）。否则选一个清单里没有的单位时，
+                    //   会把 baseSource 悄悄改成 ledger、界面误报"未导入机构清单"。
+                    var _covApply = issueCovOrgApply(units, dept2unit, unitFilter, orgList.rows);
+                    baseHit = _covApply.hit;
+                    if (!_covApply.any) { orgList = null; baseSource = 'ledger'; }
+                }
+                if (!orgList) dataCache.forEach(function (d) {
                     if (issueRowYear(d) !== baseYear) return;
                     var p = issueSplitOrg(d.unit);
-                    if (!p) return;
+                    if (!p) {
+                        // 【2026-12-16 修复】只写了一级单位的记录（如"兰州电务段"）：
+                        //   原实现直接 return ⇒ 覆盖统计整条丢弃（演示数据 5 条就全都是这种）。
+                        //   与导入清单单单位分支同口径：挂到「（未细分科室/车间）」下。
+                        var _ru0 = String(d.unit || '').replace(/\s+/g, ' ').trim();
+                        if (!_ru0) return;
+                        baseAny = true;
+                        if (unitFilter && _ru0 !== unitFilter) return;
+                        baseHit++;
+                        var U00 = units[_ru0] || (units[_ru0] = { name: _ru0, depts: {}, base: true });
+                        U00.base = true;
+                        var D00 = U00.depts['（未细分科室/车间）'] || (U00.depts['（未细分科室/车间）'] = { name: '（未细分科室/车间）', kind: '', teams: {}, count: 0, base: true });
+                        D00.base = true;
+                        return;
+                    }
+                    baseAny = true;
                     var hit = false;
                     groupsOf(p).forEach(function (g) {
                         var un = resolveUnit(g, p);
@@ -654,8 +765,23 @@
                 dataCache.forEach(function (d) {
                     if (issueRowYear(d) !== year) return;
                     var p = issueSplitOrg(d.unit);
-                    if (!p) return;
                     var hit = false, seenUnits = {}, dt = String(d.datetime || '');
+                    if (!p) {
+                        // 【2026-12-16 修复】只写到一级单位的记录同样计入覆盖（原实现整条丢弃）
+                        var _ru1 = String(d.unit || '').replace(/\s+/g, ' ').trim();
+                        if (!_ru1) return;
+                        if (unitFilter && _ru1 !== unitFilter) return;
+                        var U1 = units[_ru1] || (units[_ru1] = { name: _ru1, depts: {} });
+                        var D1 = U1.depts['（未细分科室/车间）'] || (U1.depts['（未细分科室/车间）'] = { name: '（未细分科室/车间）', kind: '', teams: {}, count: 0 });
+                        D1.count++;
+                        (D1.hits = D1.hits || []).push(d);
+                        U1.count = (U1.count || 0) + 1;
+                        (U1.hits = U1.hits || []).push(d);
+                        if (!D1.last || dt > D1.last) D1.last = dt;
+                        if (!U1.last || dt > U1.last) U1.last = dt;
+                        rows++;
+                        return;
+                    }
                     groupsOf(p).forEach(function (g) {
                         var un = resolveUnit(g, p);
                         if (unitFilter && un !== unitFilter) return;
@@ -681,7 +807,8 @@
                 });
                 // 上一年完全没有数据（首次使用）⇒ 退化为"以本年为基线"，否则分母为 0 会算成 0%
                 //   界面会明确提示这一降级，不会让人误以为覆盖率真的归零。
-                if (baseHit === 0) {
+                //   （已导入机构清单时 baseHit 来自导入清单，不走这个降级）
+                if (!orgList && !baseAny) {
                     Object.keys(units).forEach(function (un) {
                         var U = units[un]; U.base = true;
                         Object.keys(U.depts).forEach(function (dn) {
@@ -690,7 +817,7 @@
                         });
                     });
                 }
-                // 汇总（覆盖 = 当年实检条数 > 0；分母只算上一年出现过的机构）
+                // 汇总（覆盖 = 当年实检条数 > 0；分母只算应覆盖清单里的机构）
                 var tot = { expectUnits: 0, coveredUnits: 0, expectDepts: 0, coveredDepts: 0, expectTeams: 0, coveredTeams: 0, rows: rows };
                 var list = [];
                 Object.keys(units).forEach(function (un) {
@@ -703,21 +830,27 @@
                             var T = D.teams[tn];
                             // 分母只算上一年出现过的班组；本年度新设的班组照常列出（标"新增"），不参与覆盖率计算
                             if (T.base) { tE++; if (T.count > 0) { tC++; tCov++; } }
-                            teams.push({ name: tn, count: T.count, last: T.last || '', isNew: !T.base, hits: T.hits || [] });
+                            teams.push({ name: tn, count: T.count, last: T.last || '', isNew: !T.base, isBase: !!T.base, hits: T.hits || [] });
                         });
                         teams.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
                         if (D.base) { dExp++; if (D.count > 0) dCov++; }
-                        depts.push({ name: D.name, kind: D.kind, count: D.count || 0, last: D.last || '', teams: teams, teamExp: tE, teamCov: tC, isNew: !D.base, hits: D.hits || [] });
+                        depts.push({ name: D.name, kind: D.kind, count: D.count || 0, last: D.last || '', teams: teams, teamExp: tE, teamCov: tC, isNew: !D.base, isBase: !!D.base, hits: D.hits || [] });
                         tExp += tE;
                     });
                     depts.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
                     if (U.base) { tot.expectUnits++; if ((U.count || 0) > 0) tot.coveredUnits++; }
                     tot.expectDepts += dExp; tot.coveredDepts += dCov;
                     tot.expectTeams += tExp; tot.coveredTeams += tCov;
-                    list.push({ name: U.name, count: U.count || 0, last: U.last || '', depts: depts, deptExp: dExp, deptCov: dCov, teamExp: tExp, teamCov: tCov, hits: U.hits || [] });
+                    list.push({ name: U.name, count: U.count || 0, last: U.last || '', depts: depts, deptExp: dExp, deptCov: dCov, teamExp: tExp, teamCov: tCov, isBase: !!U.base, hits: U.hits || [] });
                 });
                 list.sort(function (a, b) { return b.count - a.count || a.name.localeCompare(b.name, 'zh'); });
-                return { year: year, baseYear: baseYear, baseHit: baseHit, baselineFallback: baseHit === 0, totals: tot, units: list };
+                return {
+                    year: year, baseYear: baseYear, baseHit: baseHit,
+                    baselineFallback: !orgList && !baseAny,
+                    baseSource: orgList ? 'import' : 'ledger',
+                    orgList: orgList ? { name: orgList.name || '', at: orgList.at || '', count: orgList.rows.length } : null,
+                    totals: tot, units: list
+                };
             }
             function issueCovPct(a, b) { return b > 0 ? Math.round(a / b * 100) : 0; }
             function issueCovBar(label, cov, exp, color) {
@@ -803,6 +936,630 @@
                 else if (k === 'year') _covState.year = parseInt(v, 10) || 0;
                 if (window.issueRenderCoverage) window.issueRenderCoverage();
             };
+            // ── 单位机构清单：导入 / 粘贴 / 清除 ─────────────────────────────────
+            //   【2026-12-16】与「一键导出」统一格式：表头 `一级单位 / 科室 / 车间 / 班组`
+            //   （导出文件可直接再导入）；也支持无表头的 3 列「单位 | 科室/车间 | 班组」、
+            //   以及每行一条 `单位~科室~班组` 文本。导入后规范化为路径数组落 localStorage。
+            function issueCovOrgCleanCell(v) {
+                return String(v == null ? '' : v).replace(/\r/g, '').replace(/\u00a0/g, ' ').trim();
+            }
+            function issueCovOrgCleanDept(s) {
+                return issueCovOrgCleanCell(s)
+                    .replace(/[（(]\s*(车间|科室|队)\s*[）)]\s*$/g, '')
+                    .replace(/[（(]\s*新增\s*[）)]/g, '')
+                    .trim();
+            }
+            function issueCovOrgCleanTeam(s) {
+                var t = issueCovOrgCleanCell(s).replace(/[（(]\s*新增\s*[）)]/g, '').trim();
+                if (/^[（(]\s*未细分班组\s*[）)]$/.test(t) || /^[—\-–]+$/.test(t)) return '';
+                return t;
+            }
+            // 二维表 → 机构路径原文（未规范化）
+            function issueCovOrgParseAoa(aoa) {
+                if (!aoa || !aoa.length) return [];
+                var out = [], hi = -1, cu = -1, cd = -1, ct = -1;
+                // 1) 找表头行：含「一级单位 / 单位」且同时有「科室/车间」或「班组」
+                for (var i = 0; i < Math.min(aoa.length, 20); i++) {
+                    var row = aoa[i] || [], iu = -1, idp = -1, itm = -1;
+                    for (var c0 = 0; c0 < row.length; c0++) {
+                        var c = issueCovOrgCleanCell(row[c0]).replace(/[\s　\/·]/g, '');
+                        if (!c) continue;
+                        if (itm < 0 && /(班组|工区|三级)/.test(c) && !/科室|车间|小计/.test(c)) { itm = c0; continue; }
+                        if (idp < 0 && /(科室|车间|二级单位)/.test(c) && !/小计/.test(c)) { idp = c0; continue; }
+                        if (iu < 0 && /(一级单位|单位|站段)/.test(c) && !/单位范围|单位覆盖|统计年度|应覆盖/.test(c)) { iu = c0; continue; }
+                    }
+                    if (iu >= 0 && (idp >= 0 || itm >= 0)) { hi = i; cu = iu; cd = idp; ct = itm; break; }
+                }
+                if (hi >= 0) {
+                    for (var r = hi + 1; r < aoa.length; r++) {
+                        var row2 = aoa[r] || [];
+                        var u = cu >= 0 ? issueCovOrgCleanCell(row2[cu]) : '';
+                        var d = cd >= 0 ? issueCovOrgCleanDept(row2[cd]) : '';
+                        var t = ct >= 0 ? issueCovOrgCleanTeam(row2[ct]) : '';
+                        if (!u && !d && !t) continue;
+                        if (/^(口径|提示|说明|备注|合计|—|－|-)/.test(u)) continue;
+                        if (/小计/.test(u + d + t)) continue;
+                        if (/^(已覆盖|未覆盖)/.test(t)) continue;
+                        // 表尾说明行（只有第 1 列有整句文字）：不是机构，跳过，否则会把说明当成单位
+                        if (!d && !t && (/[。；]/.test(u) || u.length > 18)) continue;
+                        if (!u && d) continue;          // 缺一级单位，无法落位
+                        if (d && t) out.push(u + '~' + d + '~' + t);
+                        else if (d) out.push(u + '~' + d);
+                        else if (t) out.push(u + '~' + t);
+                        else if (u) out.push(u);
+                    }
+                    return out;
+                }
+                // 2) 无表头：逐行（1 列=整条路径；2~3 列=单位/科室/班组）
+                for (var k = 0; k < aoa.length; k++) {
+                    var row3 = aoa[k] || [];
+                    var vals = [];
+                    for (var c3 = 0; c3 < row3.length; c3++) {
+                        var v3 = issueCovOrgCleanCell(row3[c3]);
+                        if (v3 !== '') vals.push(v3);
+                    }
+                    if (!vals.length) continue;
+                    if (vals.length === 1) {
+                        if (/^(序号|编号|单位机构|机构清单|机构名称|单位名称)$/.test(vals[0])) continue;
+                        if (/^(口径|提示|说明|备注|合计)/.test(vals[0]) || /[。；]/.test(vals[0])) continue;
+                        out.push(vals[0]);
+                        continue;
+                    }
+                    if (/^(序号|编号|\d+)$/.test(vals[0])) vals = vals.slice(1);
+                    if (!vals.length) continue;
+                    var u3 = vals[0], d3 = vals[1] ? issueCovOrgCleanDept(vals[1]) : '', t3 = vals[2] ? issueCovOrgCleanTeam(vals[2]) : '';
+                    if (/小计|合计|口径|^提示/.test(u3 + d3 + t3)) continue;
+                    if (/[。；]/.test(u3 + d3 + t3)) continue;
+                    if (d3 && t3) out.push(u3 + '~' + d3 + '~' + t3);
+                    else if (d3) out.push(u3 + '~' + d3);
+                    else if (t3) out.push(u3 + '~' + t3);
+                    else if (u3) out.push(u3);
+                }
+                return out;
+            }
+            // CSV / TSV 解析（支持双引号单元格与单元格内换行）
+            function issueCovOrgParseDelimited(txt, delim) {
+                var s = String(txt || '').replace(/\r\n?/g, '\n');
+                var rows = [], row = [], cell = '', inQ = false;
+                for (var i = 0; i < s.length; i++) {
+                    var ch = s.charAt(i);
+                    if (inQ) {
+                        if (ch === '"') {
+                            if (s.charAt(i + 1) === '"') { cell += '"'; i++; }
+                            else inQ = false;
+                        } else cell += ch;
+                    } else if (ch === '"' && cell === '') {
+                        inQ = true;
+                    } else if (ch === delim) {
+                        row.push(cell); cell = '';
+                    } else if (ch === '\n') {
+                        row.push(cell); cell = '';
+                        if (row.length > 1 || String(row[0]).trim() !== '') rows.push(row);
+                        row = [];
+                    } else cell += ch;
+                }
+                row.push(cell);
+                if (row.length > 1 || String(row[0]).trim() !== '') rows.push(row);
+                return rows;
+            }
+            function issueCovOrgParseText(txt) {
+                var s = String(txt || '').replace(/\r\n?/g, '\n');
+                if (!s.trim()) return [];
+                var first = s.split('\n')[0] || '';
+                var hasHeader = /(一级单位|单位.*科室|科室.*车间|班组)/.test(first);
+                var useTsv = s.indexOf('\t') >= 0;
+                var useCsv = !useTsv && hasHeader && s.indexOf(',') >= 0;
+                if (!useTsv && !useCsv) {
+                    // 每行一条（路径里的逗号可能是并列班组，不能当列分隔符）
+                    return s.split('\n').map(function (l) { return issueCovOrgCleanCell(l); }).filter(function (l) {
+                        return l && !/^(口径|提示|说明|备注|合计)/.test(l) && !/[。；]/.test(l);
+                    });
+                }
+                return issueCovOrgParseAoa(issueCovOrgParseDelimited(s, useTsv ? '\t' : ','));
+            }
+            // 单条原文 → 规范化路径列表（展开并列班组、补三级、去人员词）
+            function issueCovOrgCanonPaths(raw) {
+                var out = [];
+                var s = issueCovOrgCleanCell(raw);
+                if (!s) return out;
+                var p = issueSplitOrg(s);
+                if (p) {
+                    var groups = (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d, teams: p.teams }];
+                    groups.forEach(function (g) {
+                        var un = g.u || p.u || '';
+                        var dn = g.d || '';
+                        var teams = g.teams || [];
+                        if (teams.length) {
+                            teams.forEach(function (t) { out.push([un, dn, t].filter(Boolean).join('~')); });
+                        } else if (dn) {
+                            out.push([un, dn, dn].filter(Boolean).join('~'));
+                        } else if (un) {
+                            out.push(un);
+                        }
+                    });
+                    return out;
+                }
+                // 只有单个单位名（没有层级分隔符）才保留；其余解析失败的串丢弃
+                if (!/[~～>＞\/\\,，;；、|｜+＋]/.test(s)) out.push(s);
+                return out;
+            }
+            async function issueCovOrgImport(rawRows, from) {
+                var list = [], seen = {};
+                (rawRows || []).forEach(function (raw) {
+                    issueCovOrgCanonPaths(raw).forEach(function (p) {
+                        if (!p || seen[p]) return;
+                        seen[p] = 1;
+                        list.push(p);
+                    });
+                });
+                if (!list.length) {
+                    alert('没有解析到有效机构。\n支持与「一键导出」相同的表格（表头含 一级单位 / 科室·车间 / 班组），也支持每行一条「单位~科室~班组」。');
+                    return false;
+                }
+                var obj = { at: new Date().toLocaleString('zh-CN', { hour12: false }), name: from || '', rows: list };
+                try { localStorage.setItem(COV_ORG_KEY, JSON.stringify(obj)); } catch (e) {
+                    alert('保存机构清单失败：' + (e && e.message ? e.message : e));
+                    return false;
+                }
+                _covOrgMgrCtxCache = null;
+                if (window.showToast) window.showToast((from === '手动编辑' ? '已保存机构清单：' : '已导入机构清单：') + list.length + ' 条机构路径，检查覆盖统计以该清单为应覆盖基准', false, 4000);
+                if (window.issueRenderCoverage) window.issueRenderCoverage();
+                return true;
+            }
+            /* 【2026-12-16 用户口径】导入 / 粘贴 / 编辑机构合并为工具栏一个「🏢 机构管理」入口：
+               弹窗内可筛选（多关键词空格分隔）、逐行改名/删除/新增，也可从文件或粘贴解析进列表；
+               确认后统一「保存并重算」。 */
+            var _covOrgMgrRows = [], _covOrgMgrFilter = '', _covOrgMgrSaved = false;
+            // 【2026-12-16 用户口径】机构管理显示覆盖情况：本年度各单位/科室/班组已有多少条检查记录，
+            //   防止误删有数据的机构（删除前会按当前条数二次确认）。
+            var _covOrgMgrCounts = null;
+            var _covOrgMgrActiveIdx = -1;        // 当前选中/聚焦行：新增时插到该行下方
+            var _covOrgMgrFilterTimer = null;    // 筛选输入防抖
+            var _covOrgMgrCoveredN = 0;          // 已覆盖机构数（随渲染/增删维护）
+            var _covOrgMgrCtxCache = null;       // 一次模型计算同时产出应覆盖基线与覆盖条数
+            /* 【2026-12-16 性能】机构列表改为**虚拟滚动**：无论机构清单多大，DOM 里只保留
+               视口附近的几十行（原来一次性渲染 1.5 万行，新增/删除时浏览器重排+重绘会卡死十几秒）。
+               行高固定 34px、表头 31px，滚动时按 scrollTop 只替换可见窗口。 */
+            var COV_ORG_MGR_ROW_H = 34, COV_ORG_MGR_HEAD_H = 31;
+            var _covOrgMgrShown = [];            // 当前筛选命中的行下标（指向 _covOrgMgrRows）
+            var _covOrgMgrWinStart = -1, _covOrgMgrWinEnd = -1;
+            var _covOrgMgrScrollRaf = 0;
+            /* 【2026-12-16 性能】原来打开弹窗会把 issueCoverageModel 跑两遍（基线一遍、条数一遍）。
+               现在合并成一次计算，并按「年度 + 台帐数组 + 机构清单」缓存：反复打开秒开；
+               台帐保存/导入或机构清单保存/清除时显式失效。 */
+            function issueCovOrgMgrBuildContext(year, org) {
+                var sig = year + '|' + dataCache.length + '|' + (dataCache[0] ? dataCache[0].id : '') + '|'
+                    + (dataCache.length ? dataCache[dataCache.length - 1].id : '') + '|'
+                    + (org ? ('imp:' + org.rows.length + ':' + (org.at || '')) : 'ledger');
+                if (_covOrgMgrCtxCache && _covOrgMgrCtxCache.ref === dataCache && _covOrgMgrCtxCache.sig === sig) {
+                    return _covOrgMgrCtxCache;
+                }
+                var maps = { units: {}, depts: {}, teams: {} };
+                var lines = [], seen = {};
+                var pushLine = function (p) { if (p && !seen[p]) { seen[p] = 1; lines.push(p); } };
+                try {
+                    var m = issueCoverageModel(year, '');
+                    (m.units || []).forEach(function (U) {
+                        maps.units[U.name] = U.count || 0;
+                        (U.depts || []).forEach(function (D) {
+                            maps.depts[U.name + '~' + D.name] = D.count || 0;
+                            (D.teams || []).forEach(function (T) {
+                                maps.teams[U.name + '~' + D.name + '~' + T.name] = T.count || 0;
+                            });
+                        });
+                        if (!U.isBase) return;
+                        var depts = (U.depts || []).filter(function (D) { return D.isBase; });
+                        if (!depts.length) { pushLine(U.name); return; }
+                        depts.forEach(function (D) {
+                            var teams = (D.teams || []).filter(function (T) { return T.isBase; });
+                            if (!teams.length) { pushLine([U.name, D.name].filter(Boolean).join('~')); return; }
+                            teams.forEach(function (T) { pushLine([U.name, D.name, T.name].filter(Boolean).join('~')); });
+                        });
+                    });
+                } catch (e) {}
+                _covOrgMgrCtxCache = { ref: dataCache, sig: sig, lines: lines, counts: maps };
+                return _covOrgMgrCtxCache;
+            }
+            function issueCovOrgMgrCountOf(path) {
+                var s = String(path || '').trim();
+                if (!s || !_covOrgMgrCounts) return 0;
+                var segs = s.split('~').map(function (x) { return x.trim(); }).filter(Boolean);
+                if (!segs.length) return 0;
+                if (segs.length === 1) return _covOrgMgrCounts.units[segs[0]] || 0;
+                if (segs.length === 2) return _covOrgMgrCounts.depts[segs[0] + '~' + segs[1]] || 0;
+                // 规范化路径里「无班组」的科室会写成 单位~科室~科室，按科室条数统计
+                if (segs[2] === segs[1]) return _covOrgMgrCounts.depts[segs[0] + '~' + segs[1]] || 0;
+                return _covOrgMgrCounts.teams[segs[0] + '~' + segs[1] + '~' + segs[2]] || 0;
+            }
+            function issueCovOrgCanonList(rawRows) {
+                var list = [], seen = {};
+                (rawRows || []).forEach(function (raw) {
+                    issueCovOrgCanonPaths(raw).forEach(function (p) {
+                        if (!p || seen[p]) return;
+                        seen[p] = 1; list.push(p);
+                    });
+                });
+                return list;
+            }
+            function issueCovOrgMgrKeywords() {
+                return String(_covOrgMgrFilter || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+            }
+            function issueCovOrgMgrMatch(path, kws) {
+                kws = kws || issueCovOrgMgrKeywords();
+                if (!kws.length) return true;
+                var s = String(path || '').toLowerCase();
+                for (var i = 0; i < kws.length; i++) { if (s.indexOf(kws[i]) < 0) return false; }
+                return true;
+            }
+            function issueCovOrgMgrCancelFilterTimer() {
+                if (_covOrgMgrFilterTimer) { clearTimeout(_covOrgMgrFilterTimer); _covOrgMgrFilterTimer = null; }
+            }
+            // 单行 HTML：虚拟滚动只渲染视口附近几十行；样式统一走 class
+            function issueCovOrgMgrRowHtml(idx, path, cN) {
+                var covTag = cN > 0
+                    ? '<span class="cov-org-cov on" title="本年度已有检查记录">已覆盖 · ' + cN + ' 条</span>'
+                    : '<span class="cov-org-cov off" title="本年度暂无检查记录">未覆盖 · 0 条</span>';
+                return '<div class="cov-org-row" data-org-idx="' + idx + '" onclick="issueCovOrgMgrSetActiveRow(this)">'
+                    + '<div class="c-idx cov-org-num">' + (idx + 1) + '</div>'
+                    + '<div class="c-org"><input type="text" class="cov-org-input" data-org-idx="' + idx + '" value="' + escapeHtml(path || '') + '" oninput="issueCovOrgMgrEdit(this)" onfocus="issueCovOrgMgrFocus(this)" onkeydown="if(event.key===\'Enter\'){event.preventDefault();issueCovOrgMgrAdd();}"></div>'
+                    + '<div class="c-cov">' + covTag + '</div>'
+                    + '<div class="c-op"><button class="cov-org-del" onclick="event.stopPropagation();issueCovOrgMgrDelRow(this)">删除</button></div>'
+                    + '</div>';
+            }
+            function issueCovOrgMgrUpdateCountText(shownLen) {
+                var total = _covOrgMgrRows.length;
+                var hasFilter = issueCovOrgMgrKeywords().length > 0;
+                var cnt = document.getElementById('issueCovOrgMgrCount');
+                if (cnt) cnt.textContent = (hasFilter ? '显示 ' + (shownLen == null ? total : shownLen) + ' / ' : '共 ') + total + ' 条 · 已覆盖 ' + _covOrgMgrCoveredN + ' 条';
+            }
+            // 只渲染当前滚动视口附近的行（虚拟滚动，DOM 永远只有几十行）
+            function issueCovOrgMgrRenderWindow() {
+                var box = document.getElementById('issueCovOrgMgrList');
+                if (!box) return;
+                var body = document.getElementById('issueCovOrgMgrBody');
+                if (!body) return;
+                var shown = _covOrgMgrShown, n = shown.length;
+                if (!n) return;
+                var rowH = COV_ORG_MGR_ROW_H, headH = COV_ORG_MGR_HEAD_H;
+                var scrollTop = box.scrollTop || 0;
+                var viewH = box.clientHeight || 360;
+                var start = Math.floor(Math.max(0, scrollTop - headH) / rowH) - 4;
+                if (start < 0) start = 0;
+                var end = Math.ceil(Math.max(0, scrollTop - headH + Math.max(rowH, viewH - headH)) / rowH) + 4;
+                if (end > n) end = n;
+                if (start === _covOrgMgrWinStart && end === _covOrgMgrWinEnd && body.getAttribute('data-win-total') === String(n)) return;
+                _covOrgMgrWinStart = start; _covOrgMgrWinEnd = end;
+                var rows = _covOrgMgrRows;
+                var html = ['<div style="height:' + (start * rowH) + 'px"></div>'];
+                for (var k = start; k < end; k++) {
+                    var idx = shown[k];
+                    html.push(issueCovOrgMgrRowHtml(idx, rows[idx], issueCovOrgMgrCountOf(rows[idx])));
+                }
+                html.push('<div style="height:' + ((n - end) * rowH) + 'px"></div>');
+                body.innerHTML = html.join('');
+                body.setAttribute('data-win-total', String(n));
+            }
+            window.issueCovOrgMgrOnScroll = function () {
+                if (_covOrgMgrScrollRaf) return;
+                _covOrgMgrScrollRaf = requestAnimationFrame(function () {
+                    _covOrgMgrScrollRaf = 0;
+                    issueCovOrgMgrRenderWindow();
+                });
+            };
+            function issueCovOrgMgrRenderList(opts) {
+                opts = opts || {};
+                var box = document.getElementById('issueCovOrgMgrList');
+                if (!box) return;
+                var rows = _covOrgMgrRows, total = rows.length;
+                var kws = issueCovOrgMgrKeywords(), hasFilter = kws.length > 0;
+                var shown = [], covN = 0;
+                for (var i = 0; i < total; i++) {
+                    var c = issueCovOrgMgrCountOf(rows[i]);
+                    if (c > 0) covN++;
+                    if (!hasFilter || issueCovOrgMgrMatch(rows[i], kws)) shown.push(i);
+                }
+                _covOrgMgrShown = shown;
+                var cnt = document.getElementById('issueCovOrgMgrCount');
+                _covOrgMgrCoveredN = covN;
+                if (cnt) cnt.textContent = (hasFilter ? '显示 ' + shown.length + ' / ' : '共 ') + total + ' 条 · 已覆盖 ' + covN + ' 条';
+                var clearBtn = document.getElementById('issueCovOrgMgrClearBtn');
+                if (clearBtn) clearBtn.style.display = _covOrgMgrSaved ? '' : 'none';
+                if (opts.resetScroll) { try { box.scrollTop = 0; } catch (e) {} }
+                if (!total) {
+                    box.innerHTML = '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:0.76rem">暂无机构，请点「＋ 新增一条」或「导入文件 / 粘贴导入」</div>';
+                    _covOrgMgrWinStart = _covOrgMgrWinEnd = -1;
+                    return;
+                }
+                if (!shown.length) {
+                    box.innerHTML = '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:0.76rem">没有匹配「' + escapeHtml(_covOrgMgrFilter) + '」的机构</div>';
+                    _covOrgMgrWinStart = _covOrgMgrWinEnd = -1;
+                    return;
+                }
+                if (!box.querySelector('.cov-org-head') || !document.getElementById('issueCovOrgMgrBody')) {
+                    box.innerHTML = '<div class="cov-org-head">'
+                        + '<div class="c-idx">#</div>'
+                        + '<div class="c-org">机构（单位~科室/车间~班组）</div>'
+                        + '<div class="c-cov">本年度覆盖</div>'
+                        + '<div class="c-op">操作</div>'
+                        + '</div><div id="issueCovOrgMgrBody"></div>';
+                }
+                _covOrgMgrWinStart = -1; _covOrgMgrWinEnd = -1;
+                issueCovOrgMgrRenderWindow();
+            }
+            function issueEnsureCovOrgModal() {
+                var el = document.getElementById('issue-covOrgManageModal');
+                if (el) return el;
+                var bS = 'padding:4px 10px;border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:8px;font-size:0.75rem;font-weight:600;cursor:pointer;white-space:nowrap';
+                el = document.createElement('div');
+                el.id = 'issue-covOrgManageModal';
+                el.className = 'modal';
+                el.innerHTML = '<div class="modal-content wide" style="max-width:860px">'
+                    + '<div class="modal-header"><div class="modal-title" style="color:#fff">🏢 单位机构管理</div>'
+                    + '<button class="modal-close" onclick="closeModal(\'issue-covOrgManageModal\')" title="关闭">×</button></div>'
+                    + '<div class="modal-body" style="padding:14px 18px">'
+                    + '<style>'
+                    + '#issueCovOrgMgrList .cov-org-head,#issueCovOrgMgrList .cov-org-row{display:grid;grid-template-columns:44px minmax(0,1fr) 110px 64px;align-items:center;box-sizing:border-box}'
+                    + '#issueCovOrgMgrList .cov-org-head{position:sticky;top:0;z-index:2;height:31px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:0.74rem;font-weight:600}'
+                    + '#issueCovOrgMgrList .cov-org-row{height:34px;border-bottom:1px solid #f1f5f9;font-size:0.74rem}'
+                    + '#issueCovOrgMgrList .cov-org-row:hover{background:#f8fafc}'
+                    + '#issueCovOrgMgrList .c-idx{padding:0 8px;color:#94a3b8;text-align:left}'
+                    + '#issueCovOrgMgrList .c-org{padding:0 8px;min-width:0}'
+                    + '#issueCovOrgMgrList .c-cov{padding:0 8px;text-align:center;white-space:nowrap}'
+                    + '#issueCovOrgMgrList .c-op{padding:0 8px;text-align:center}'
+                    + '#issueCovOrgMgrList input.cov-org-input{width:100%;box-sizing:border-box;padding:4px 8px;border:1px solid #e2e8f0;border-radius:6px;font-size:0.74rem}'
+                    + '#issueCovOrgMgrList .cov-org-cov{display:inline-block;padding:1px 7px;border-radius:999px;font-size:0.68rem;white-space:nowrap}'
+                    + '#issueCovOrgMgrList .cov-org-cov.on{background:#ecfdf5;color:#059669;font-weight:600}'
+                    + '#issueCovOrgMgrList .cov-org-cov.off{background:#f8fafc;color:#94a3b8}'
+                    + '#issueCovOrgMgrList .cov-org-del{padding:2px 8px;border:1px solid #fecaca;background:#fef2f2;color:#dc2626;border-radius:6px;font-size:0.7rem;cursor:pointer}'
+                    + '</style>'
+                    + '<div id="issueCovOrgMgrNote" style="font-size:0.74rem;color:#64748b;margin-bottom:8px;line-height:1.7"></div>'
+                    + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">'
+                    + '<input id="issueCovOrgMgrSearch" type="text" placeholder="🔍 筛选机构（单位 / 车间 / 班组，多关键词用空格分开）" oninput="issueCovOrgMgrFilterSoon(this.value)" style="flex:1;min-width:180px;padding:5px 9px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.76rem">'
+                    + '<button style="' + bS + 'border-color:#059669;color:#059669;background:#ecfdf5" onclick="issueCovOrgMgrPick()">📥 导入文件</button>'
+                    + '<button style="' + bS + '" onclick="issueCovOrgMgrTogglePaste()">📋 粘贴导入</button>'
+                    + '<button style="' + bS + '" title="在当前选中行下方新增一条；未选中时追加到末尾" onclick="issueCovOrgMgrAdd()">＋ 新增一条</button>'
+                    + '<button id="issueCovOrgMgrClearBtn" style="' + bS + 'border-color:#d97706;color:#b45309;background:#fffbeb;display:none" onclick="issueCovOrgMgrClear()">↩ 恢复上一年</button>'
+                    + '<span id="issueCovOrgMgrCount" style="font-size:0.72rem;color:#64748b"></span>'
+                    + '<input type="file" id="issueCovOrgFile" accept=".xlsx,.xls,.csv,.txt" style="display:none" onchange="issueCovOrgMgrFileChange(this)">'
+                    + '</div>'
+                    + '<div id="issueCovOrgPastePanel" style="display:none;margin-bottom:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px">'
+                    + '<div style="font-size:0.72rem;color:#64748b;margin-bottom:6px;line-height:1.7">支持三种写法（任选其一）：<br>'
+                    + '① 与「一键导出」相同的表格：表头含 <b>一级单位 / 科室·车间 / 班组</b>（可直接复制整块粘贴，含表头）；<br>'
+                    + '② 无表头 3 列：单位、科室/车间、班组（Tab 或逗号分隔）；<br>'
+                    + '③ 每行一条机构路径：<code>单位~科室~班组</code>（第 3 段可逗号并列多个班组）。</div>'
+                    + '<textarea id="issueCovOrgPaste" rows="7" placeholder="一级单位&#9;科室 / 车间&#9;班组&#10;兰州电务段&#9;河口南信号车间&#9;河口南信号工区" style="width:100%;padding:8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.75rem;line-height:1.6;font-family:Consolas,monospace"></textarea>'
+                    + '<div style="text-align:right;margin-top:6px"><button class="btn btn-primary" style="padding:4px 12px;font-size:0.76rem" onclick="issueCovOrgMgrParsePaste()">解析到列表</button></div>'
+                    + '</div>'
+                    + '<div style="font-size:0.72rem;color:#94a3b8;margin-bottom:6px;line-height:1.6">每行一条：<code>一级单位~科室/车间~班组</code>（可直接改名、增行、删行；「＋ 新增一条」会插在当前选中行下方；也可从表格复制 Tab 分列粘贴）。右侧显示该机构本年度检查条数与覆盖状态；保存后检查覆盖统计按此清单作为应覆盖基准（当年新出现的机构仍标「新增」）。</div>'
+                    + '<div id="issueCovOrgMgrList" onscroll="issueCovOrgMgrOnScroll()" style="height:360px;max-height:60vh;overflow:auto;border:1px solid #e2e8f0;border-radius:8px;background:#fff"></div>'
+                    + '</div>'
+                    + '<div class="modal-footer"><button class="btn btn-secondary" onclick="closeModal(\'issue-covOrgManageModal\')">取消</button>'
+                    + '<button class="btn btn-primary" onclick="issueCovOrgMgrSave()">保存并重算</button></div>'
+                    + '</div>';
+                (document.body || document.documentElement).appendChild(el);
+                return el;
+            }
+            window.issueCovOrgManage = function () {
+                var year = _covState.year || new Date().getFullYear();
+                var org = issueCovOrgGet();
+                _covOrgMgrSaved = !!org;
+                var ctx = issueCovOrgMgrBuildContext(year, org);
+                _covOrgMgrRows = org ? org.rows.slice() : ctx.lines.slice();
+                _covOrgMgrCounts = ctx.counts;
+                _covOrgMgrFilter = '';
+                _covOrgMgrActiveIdx = -1;
+                issueCovOrgMgrCancelFilterTimer();
+                issueEnsureCovOrgModal();
+                var s = document.getElementById('issueCovOrgMgrSearch');
+                if (s) s.value = '';
+                var p = document.getElementById('issueCovOrgPastePanel');
+                if (p) p.style.display = 'none';
+                var note = document.getElementById('issueCovOrgMgrNote');
+                if (note) {
+                    note.innerHTML = org
+                        ? '当前来源：已导入 / 编辑的机构清单（' + _covOrgMgrRows.length + ' 条' + (org.at ? '，' + escapeHtml(org.at) : '') + '）；可直接筛选修改，保存后覆盖该清单。'
+                        : '当前来源：' + (year - 1) + ' 年台账中出现过的机构（' + _covOrgMgrRows.length + ' 条）；保存后转为自定义机构清单，可用「↩ 恢复上一年」还原。';
+                }
+                openModal('issue-covOrgManageModal');
+                issueCovOrgMgrRenderList({ resetScroll: true });
+            };
+            window.issueCovOrgMgrFilter = function (v) {
+                issueCovOrgMgrCancelFilterTimer();
+                _covOrgMgrFilter = String(v || '');
+                issueCovOrgMgrRenderList({ resetScroll: true });
+            };
+            // 输入筛选时防抖 120ms，连续打字不逐字重建列表
+            window.issueCovOrgMgrFilterSoon = function (v) {
+                _covOrgMgrFilter = String(v || '');
+                issueCovOrgMgrCancelFilterTimer();
+                _covOrgMgrFilterTimer = setTimeout(function () {
+                    _covOrgMgrFilterTimer = null;
+                    issueCovOrgMgrRenderList({ resetScroll: true });
+                }, 120);
+            };
+            window.issueCovOrgMgrFocus = function (el) {
+                var idx = parseInt(el && el.getAttribute ? el.getAttribute('data-org-idx') : '-1', 10);
+                if (idx >= 0 && idx < _covOrgMgrRows.length) _covOrgMgrActiveIdx = idx;
+            };
+            window.issueCovOrgMgrSetActiveRow = function (el) {
+                var row = el && el.closest ? el.closest('.cov-org-row') : null;
+                var idx = row ? parseInt(row.getAttribute('data-org-idx'), 10) : -1;
+                if (idx >= 0 && idx < _covOrgMgrRows.length) _covOrgMgrActiveIdx = idx;
+            };
+            window.issueCovOrgMgrEdit = function (el) {
+                var idx = parseInt(el && el.getAttribute ? el.getAttribute('data-org-idx') : '-1', 10);
+                if (idx >= 0 && idx < _covOrgMgrRows.length) {
+                    _covOrgMgrRows[idx] = el.value;
+                    _covOrgMgrActiveIdx = idx;
+                }
+            };
+            window.issueCovOrgMgrDelRow = function (btn) {
+                var row = btn && btn.closest ? btn.closest('.cov-org-row') : null;
+                var idx = row ? parseInt(row.getAttribute('data-org-idx'), 10) : -1;
+                if (idx >= 0) window.issueCovOrgMgrDel(idx);
+            };
+            window.issueCovOrgMgrDel = function (idx) {
+                idx = parseInt(idx, 10);
+                if (!(idx >= 0 && idx < _covOrgMgrRows.length)) return;
+                var path = String(_covOrgMgrRows[idx] || '').trim();
+                var n = issueCovOrgMgrCountOf(path);
+                if (n > 0) {
+                    if (!confirm('机构「' + path + '」本年度已有 ' + n + ' 条检查记录。\n删除后该机构将不再计入应覆盖清单，检查覆盖统计与导出会同步变化。\n确认仍要删除？')) return;
+                }
+                issueCovOrgMgrCancelFilterTimer();
+                var hadFilter = issueCovOrgMgrKeywords().length > 0;
+                var oldLen = _covOrgMgrRows.length;
+                _covOrgMgrRows.splice(idx, 1);
+                if (n > 0) _covOrgMgrCoveredN = Math.max(0, _covOrgMgrCoveredN - 1);
+                if (_covOrgMgrActiveIdx === idx) _covOrgMgrActiveIdx = idx - 1;
+                else if (_covOrgMgrActiveIdx > idx) _covOrgMgrActiveIdx--;
+                if (_covOrgMgrActiveIdx >= _covOrgMgrRows.length) _covOrgMgrActiveIdx = _covOrgMgrRows.length - 1;
+                var box = document.getElementById('issueCovOrgMgrList');
+                if (!_covOrgMgrRows.length || hadFilter || !box || !box.querySelector('#issueCovOrgMgrBody') || !_covOrgMgrShown || _covOrgMgrShown.length !== oldLen) {
+                    issueCovOrgMgrRenderList();
+                    return;
+                }
+                // 非筛选态：_covOrgMgrShown 即 0..oldLen-1，删掉一个下标并重排（O(n) 整数，不碰整表 DOM）
+                var shown = _covOrgMgrShown;
+                shown.splice(idx, 1);
+                for (var k = idx; k < shown.length; k++) shown[k] = k;
+                _covOrgMgrWinStart = -1; _covOrgMgrWinEnd = -1;
+                issueCovOrgMgrUpdateCountText(shown.length);
+                issueCovOrgMgrRenderWindow();
+            };
+            window.issueCovOrgMgrAdd = function () {
+                issueCovOrgMgrCancelFilterTimer();
+                var hadFilter = issueCovOrgMgrKeywords().length > 0;
+                var oldLen = _covOrgMgrRows.length;
+                var insertAt = (_covOrgMgrActiveIdx >= 0 && _covOrgMgrActiveIdx < _covOrgMgrRows.length)
+                    ? _covOrgMgrActiveIdx + 1 : _covOrgMgrRows.length;
+                _covOrgMgrRows.splice(insertAt, 0, '');
+                _covOrgMgrActiveIdx = insertAt;
+                _covOrgMgrFilter = '';
+                var s = document.getElementById('issueCovOrgMgrSearch');
+                if (s) s.value = '';
+                var box = document.getElementById('issueCovOrgMgrList');
+                if (hadFilter || !box || !box.querySelector('#issueCovOrgMgrBody') || !_covOrgMgrShown || _covOrgMgrShown.length !== oldLen) {
+                    issueCovOrgMgrRenderList();
+                } else {
+                    var shown = _covOrgMgrShown;
+                    for (var k = 0; k < shown.length; k++) { if (shown[k] >= insertAt) shown[k]++; }
+                    shown.splice(insertAt, 0, insertAt);
+                    _covOrgMgrWinStart = -1; _covOrgMgrWinEnd = -1;
+                    issueCovOrgMgrUpdateCountText(shown.length);
+                    issueCovOrgMgrRenderWindow();
+                }
+                // 把新行滚进视口并聚焦（虚拟滚动下只重画窗口内几十行，不再整表重排）
+                var pos = -1;
+                if (_covOrgMgrShown) {
+                    for (var j = 0; j < _covOrgMgrShown.length; j++) { if (_covOrgMgrShown[j] === insertAt) { pos = j; break; } }
+                }
+                if (box && pos >= 0) {
+                    var rowH = COV_ORG_MGR_ROW_H, headH = COV_ORG_MGR_HEAD_H;
+                    var rowTop = headH + pos * rowH;
+                    var viewH = box.clientHeight || 360;
+                    var viewTop = box.scrollTop || 0;
+                    var targetTop = -1;
+                    if (rowTop < viewTop + headH) targetTop = Math.max(0, rowTop - headH);
+                    else if (rowTop + rowH > viewTop + viewH) targetTop = rowTop + rowH - viewH;
+                    if (targetTop >= 0) { box.scrollTop = targetTop; issueCovOrgMgrRenderWindow(); }
+                    var target = box.querySelector('.cov-org-row[data-org-idx="' + insertAt + '"] input');
+                    if (target) { try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); } }
+                }
+            };
+            window.issueCovOrgMgrTogglePaste = function () {
+                var p = document.getElementById('issueCovOrgPastePanel');
+                if (p) p.style.display = (p.style.display === 'none' || !p.style.display) ? 'block' : 'none';
+            };
+            window.issueCovOrgMgrParsePaste = function () {
+                var txt = String((document.getElementById('issueCovOrgPaste') || {}).value || '');
+                if (!txt.trim()) { alert('请先粘贴机构清单内容'); return; }
+                var list = issueCovOrgCanonList(issueCovOrgParseText(txt));
+                if (!list.length) {
+                    alert('没有解析到有效机构。\n支持与「一键导出」相同的表格（表头含 一级单位 / 科室·车间 / 班组），也支持每行一条「单位~科室~班组」。');
+                    return;
+                }
+                _covOrgMgrRows = list;
+                _covOrgMgrFilter = '';
+                _covOrgMgrActiveIdx = -1;
+                issueCovOrgMgrCancelFilterTimer();
+                var s = document.getElementById('issueCovOrgMgrSearch');
+                if (s) s.value = '';
+                var p = document.getElementById('issueCovOrgPastePanel');
+                if (p) p.style.display = 'none';
+                var note = document.getElementById('issueCovOrgMgrNote');
+                if (note) note.innerHTML = '已从粘贴内容解析 ' + list.length + ' 条机构到列表（尚未保存）；请检查后点「保存并重算」。';
+                issueCovOrgMgrRenderList();
+                if (window.showToast) window.showToast('已解析 ' + list.length + ' 条机构到列表，请检查后点「保存并重算」', false, 3500);
+            };
+            window.issueCovOrgMgrPick = function () {
+                var f = document.getElementById('issueCovOrgFile');
+                if (f) f.click();
+            };
+            window.issueCovOrgMgrFileChange = async function (input) {
+                var f = input && input.files && input.files[0];
+                if (!f) return;
+                try {
+                    var name = f.name || '', rawRows = [];
+                    if (/\.(xlsx|xls)$/i.test(name)) {
+                        if (!(await window.requireLib(LIB_XLSX_ISSUE, { feature: '机构清单导入' }))) { input.value = ''; return; }
+                        if (typeof XLSX === 'undefined') { alert('Excel 解析组件未加载，请联网后重试'); input.value = ''; return; }
+                        var buf = await f.arrayBuffer();
+                        var wb = XLSX.read(buf, { type: 'array' });
+                        for (var i = 0; i < wb.SheetNames.length; i++) {
+                            var aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[i]], { header: 1, defval: '', raw: false });
+                            var rows = issueCovOrgParseAoa(aoa);
+                            if (rows.length) { rawRows = rows; break; }
+                        }
+                    } else {
+                        // 【2026-12-16 修复】与检查信息 CSV 导入同口径：先自动识别 UTF-8/GBK 再解析，
+                        //   否则 Excel 另存的 GBK CSV 会整份乱码、提示"没有解析到有效机构"。
+                        var _orgTxt = (typeof window.dsReadTextFileAutoEnc === 'function')
+                            ? await window.dsReadTextFileAutoEnc(f) : await f.text();
+                        rawRows = issueCovOrgParseText(_orgTxt);
+                    }
+                    input.value = '';
+                    var list = issueCovOrgCanonList(rawRows);
+                    if (!list.length) {
+                        alert('没有从文件中解析到有效机构。\n支持与「一键导出」相同的表格（表头含 一级单位 / 科室·车间 / 班组），也支持每行一条「单位~科室~班组」。');
+                        return;
+                    }
+                    _covOrgMgrRows = list;
+                    _covOrgMgrFilter = '';
+                    _covOrgMgrActiveIdx = -1;
+                    issueCovOrgMgrCancelFilterTimer();
+                    var s = document.getElementById('issueCovOrgMgrSearch');
+                    if (s) s.value = '';
+                    var note = document.getElementById('issueCovOrgMgrNote');
+                    if (note) note.innerHTML = '已从「' + escapeHtml(name) + '」解析 ' + list.length + ' 条机构到列表（尚未保存）；请检查后点「保存并重算」。';
+                    issueCovOrgMgrRenderList();
+                    if (window.showToast) window.showToast('已解析 ' + list.length + ' 条机构到列表，请检查后点「保存并重算」', false, 3500);
+                } catch (e) {
+                    input.value = '';
+                    alert('导入机构清单失败：' + (e && e.message ? e.message : e));
+                }
+            };
+            window.issueCovOrgMgrSave = async function () {
+                var rawRows = [];
+                (_covOrgMgrRows || []).forEach(function (line) {
+                    var s = String(line || '').trim();
+                    if (!s) return;
+                    // 兼容从表格复制来的 Tab 分列（单位 \t 科室 \t 班组）
+                    if (s.indexOf('\t') >= 0) s = s.split('\t').map(function (x) { return x.trim(); }).filter(Boolean).join('~');
+                    rawRows.push(s);
+                });
+                if (!rawRows.length) { alert('至少保留 1 条机构（每行一条：单位~科室/车间~班组）'); return; }
+                var ok = await issueCovOrgImport(rawRows, '手动编辑');
+                if (ok) closeModal('issue-covOrgManageModal');
+            };
+            window.issueCovOrgMgrClear = function () {
+                if (!confirm('清除已导入 / 编辑的机构清单？清除后检查覆盖统计将恢复为「以上一年台账机构为依据」。')) return;
+                try { localStorage.removeItem(COV_ORG_KEY); } catch (e) {}
+                _covOrgMgrCtxCache = null;
+                closeModal('issue-covOrgManageModal');
+                if (window.issueRenderCoverage) window.issueRenderCoverage();
+                if (window.showToast) window.showToast('已恢复以上一年台账机构为依据', false, 3000);
+            };
             // 【2026-12-01 新增】覆盖情况一键导出（xlsx）
             //   按**一级单位**分块：每块先列该单位下的科室/车间与班组明细，再补一行小计；
             //   导出范围跟随当前的「单位 / 年度」筛选，导出的就是屏幕上看到的那份口径。
@@ -815,9 +1572,12 @@
                 if (!m.units.length) { alert('该年度暂无可导出的覆盖数据'); return; }
                 var T = m.totals, scope = _covState.unit || '全部单位';
                 var pct = issueCovPct;
+                var baseLabel = m.baseSource === 'import'
+                    ? '导入机构清单（' + m.orgList.count + ' 条' + (m.orgList.at ? '，导入于 ' + m.orgList.at : '') + '）'
+                    : (m.baseYear + ' 年度台账');
                 var aoa = [];
                 aoa.push(['覆盖情况统计（按一级单位）']);
-                aoa.push(['统计年度', year + ' 年度', '应覆盖清单基准', m.baseYear + ' 年度', '单位范围', scope]);
+                aoa.push(['统计年度', year + ' 年度', '应覆盖清单基准', baseLabel, '单位范围', scope]);
                 aoa.push(['单位覆盖', T.coveredUnits + ' / ' + T.expectUnits + ' 个', pct(T.coveredUnits, T.expectUnits) + '%']);
                 aoa.push(['科室 / 车间覆盖', T.coveredDepts + ' / ' + T.expectDepts + ' 个', pct(T.coveredDepts, T.expectDepts) + '%']);
                 aoa.push(['班组覆盖', T.coveredTeams + ' / ' + T.expectTeams + ' 个', pct(T.coveredTeams, T.expectTeams) + '%']);
@@ -840,8 +1600,10 @@
                     aoa.push([U.name, '— 小计 —', '科室/车间 ' + U.deptCov + '/' + U.deptExp + ' · 班组 ' + U.teamCov + '/' + U.teamExp, U.count || 0, String(U.last || '').slice(0, 16), U.count > 0 ? '已覆盖' : '未覆盖']);
                 });
                 aoa.push([]);
-                aoa.push(['口径：覆盖 = 该机构在本年度至少有 1 条检查记录；分母为该机构在 ' + m.baseYear + ' 年台账中出现过。']);
+                aoa.push(['口径：覆盖 = 该机构在本年度至少有 1 条检查记录；分母为应覆盖清单（'
+                    + (m.baseSource === 'import' ? '已导入机构清单' : m.baseYear + ' 年台账中出现过') + '）。']);
                 aoa.push(['一条记录同时检查多个班组时，该记录分别计入各自班组各 1 条；单位「检查条数」按记录去重计数。']);
+                aoa.push(['本表与「导入机构」格式统一：可直接把本表（含表头 一级单位 / 科室 / 车间 / 班组）导入为机构清单。']);
                 var ws = XLSX.utils.aoa_to_sheet(aoa);
                 ws['!cols'] = [{ wch: 20 }, { wch: 26 }, { wch: 28 }, { wch: 10 }, { wch: 18 }, { wch: 14 }];
                 var wb = XLSX.utils.book_new();
@@ -877,21 +1639,13 @@
                 }
                 var year = _covState.year, baseYear = year - 1;
 
-                var unitSet = {}, _d2uRender = issueBuildDept2Unit();
-                dataCache.forEach(function (d) {
-                    var y = issueRowYear(d);
-                    if (y !== year && y !== baseYear) return;
-                    var p = issueSplitOrg(d.unit);
-                    if (!p) return;
-                    var gs = (p.groups && p.groups.length) ? p.groups : [{ u: p.u, d: p.d }];
-                    gs.forEach(function (g) {
-                        unitSet[g.u || p.u || _d2uRender[g.d] || '（未标注单位）'] = 1;
-                    });
-                });
-                var unitList = Object.keys(unitSet).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+                // 单位下拉：直接取模型里的一级单位（含导入机构里本年度尚无检查记录的单位，
+                //   否则这些单位在下拉里选不到、也无法单独查看/导出）
+                var mAll = issueCoverageModel(year, '');
+                var unitList = mAll.units.map(function (U) { return U.name; }).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
                 if (_covState.unit && unitList.indexOf(_covState.unit) < 0) _covState.unit = '';
 
-                var m = issueCoverageModel(year, _covState.unit);
+                var m = _covState.unit ? issueCoverageModel(year, _covState.unit) : mAll;
                 var T = m.totals;
 
                 var html = '<style>#issue-breakdownContent .issue-cov-n{color:#2563eb;font-weight:700;cursor:pointer;border-bottom:1px dashed #93c5fd;padding:0 1px;border-radius:2px}'
@@ -909,7 +1663,20 @@
                     + '</select>'
                     // 一键导出：按当前筛选的年度 / 单位范围，逐一级单位导出覆盖率与明细
                     + '<button onclick="issueExportCoverage()" title="按一级单位导出当前年度覆盖情况" style="padding:4px 10px;border:1px solid #2563eb;background:#eff6ff;color:#2563eb;border-radius:8px;font-size:0.76rem;font-weight:600;cursor:pointer">⬇ 一键导出</button>'
-                    + '<span style="font-size:0.72rem;color:#64748b">统计周期 ' + year + '-01-01 ~ ' + year + '-12-31；机构名称以 ' + baseYear + ' 年台账为依据</span>'
+                    + '<button onclick="issueCovOrgManage()" title="导入 / 粘贴 / 编辑单位机构（支持筛选）" style="padding:4px 10px;border:1px solid #059669;background:#ecfdf5;color:#059669;border-radius:8px;font-size:0.76rem;font-weight:600;cursor:pointer">🏢 机构管理</button>'
+                    + '<span style="font-size:0.72rem;color:#64748b">统计周期 ' + year + '-01-01 ~ ' + year + '-12-31；'
+                    + (m.baseSource === 'import'
+                        ? '应覆盖清单：已导入机构（' + m.orgList.count + ' 条）'
+                        : '机构名称以 ' + baseYear + ' 年台账为依据') + '</span>'
+                    + '</div>';
+                html += '<div style="font-size:0.7rem;color:#94a3b8;margin-bottom:10px;line-height:1.6">'
+                    + (m.baseSource === 'import'
+                        ? '应覆盖清单（分母）：已导入机构清单 ' + m.orgList.count + ' 条'
+                            + (m.orgList.name ? '（' + escapeHtml(m.orgList.name) + '）' : '')
+                            + (m.orgList.at ? '，导入于 ' + escapeHtml(m.orgList.at) : '')
+                            + '；当年新出现的机构标「新增」照常列出、不计入分母。'
+                        : '应覆盖清单（分母）：未导入机构清单，沿用 ' + baseYear + ' 年台账中出现过的机构。')
+                    + ' 点「🏢 机构管理」可筛选/编辑机构、导入文件或粘贴（格式与「一键导出」统一：表头 一级单位 / 科室 / 车间 / 班组，导出文件可直接再导入；也支持每行一条 单位~科室~班组）。'
                     + '</div>';
                 if (m.baselineFallback) {
                     html += '<div style="font-size:0.74rem;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;margin-bottom:10px">'
@@ -973,7 +1740,8 @@
                     });
                 });
                 html += '</tbody></table></div>';
-                html += '<div style="font-size:0.7rem;color:#94a3b8;margin-top:8px">口径：覆盖 = 该单元在本年度有至少 1 条检查记录；分母为 ' + baseYear + ' 年台账出现过的机构。'
+                html += '<div style="font-size:0.7rem;color:#94a3b8;margin-top:8px">口径：覆盖 = 该单元在本年度有至少 1 条检查记录；分母为 '
+                    + (m.baseSource === 'import' ? '已导入机构清单中的机构。' : baseYear + ' 年台账出现过的机构。')
                     + '一条记录同时检查多个班组时（如「洛门钢轨修理工区,武山维修工区」），该记录会<strong>分别计入各自班组</strong>，各记 1 条；'
                     + '车间 / 单位的「共 N 条」按记录去重计数，不随并列班组数翻倍。'
                     + '二级机构按名称归类（含"车间"→车间，含"科"或"中心/室/部"→科室），仅影响归类展示，不影响覆盖计算。'
@@ -985,7 +1753,7 @@
             // ══════════════════════════════════════════════════════════════════════
             // 【2026-12-05 用户口径】统计面板改为**三个并列视图**，点谁显示谁（互斥，不再同屏堆叠）：
             //   📊 数据统计分析   —— 指标卡 / 性质分布 / 类别排行 / 分组统计（按专业·按单位，保留为二级）
-            //   🏢 覆盖统计       —— 单位·科室车间·班组三级覆盖（原「覆盖情况」，按用户口径改名）
+            //   🏢 检查覆盖统计   —— 单位·科室车间·班组三级覆盖（原「覆盖情况」，按用户口径改名）
             //   📅 月度风险覆盖统计 —— 风险清单按月应检 / 已检 / 发现问题（risk-coverage.js）
             //   三者共用一个渲染容器 #issue-breakdownContent，一次只渲染一个；
             //   顶部按钮是**一级 tab**（class .issue-stat-tab），面板里的按专业/按单位仍是二级按钮。
@@ -1029,12 +1797,12 @@
                 content.style.display = 'block';
                 var tabBtn = function (view, label) {
                     return '<button class="issue-stat-tab" data-view="' + view + '" onclick="issueShowStatView(\'' + view + '\')" '
-                        + 'style="background:#fff;border:1px solid #e2e8f0;color:#475569;border-radius:8px;padding:7px 16px;font-size:0.8rem;cursor:pointer;font-weight:600">' + label + '</button>';
+                        + 'style="background:#fff;border:1px solid #e2e8f0;color:#475569;border-radius:10px;padding:10px 20px;font-size:0.9rem;cursor:pointer;font-weight:600">' + label + '</button>';
                 };
                 var html = '<style>'
                     + '#issue-statsContent{min-width:0}'
                     + '#issue-statsContent #issue-breakdownContent{min-width:0;max-width:100%}'
-                    + '#issue-statsContent .issue-stat-tabs{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}'
+                    + '#issue-statsContent .issue-stat-tabs{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px}'
                     + '#issue-statsContent .issue-stat-tab{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}'
                     + '#issue-statsContent .stats-bar-fill{transition:width 0.7s cubic-bezier(0.4,0,0.2,1)}'
                     + '#issue-statsContent .stats-card{transition:all 0.2s ease}'
@@ -1042,13 +1810,13 @@
                     // 窄屏（≤640）：三个 tab 均分两行，最后一个独占一行，不再因为字宽被挤出边界
                     + '@media (max-width:640px){'
                     + '#issue-statsContent .issue-stat-tabs{gap:6px;margin-bottom:10px}'
-                    + '#issue-statsContent .issue-stat-tab{flex:1 1 calc(50% - 3px);min-width:0;padding:7px 8px!important;font-size:0.75rem!important;text-align:center}'
+                    + '#issue-statsContent .issue-stat-tab{flex:1 1 calc(50% - 3px);min-width:0;padding:9px 10px!important;font-size:0.8rem!important;text-align:center}'
                     + '#issue-statsContent .issue-stat-tab:last-child{flex:1 1 100%}'
                     + '}'
                     + '</style>';
                 html += '<div class="issue-stat-tabs">'
                     + tabBtn('main', '📊 数据统计分析')
-                    + tabBtn('coverage', '🏢 覆盖统计')
+                    + tabBtn('coverage', '🏢 检查覆盖统计')
                     + tabBtn('riskcov', '📅 月度风险覆盖统计')
                     + '</div>'
                     + '<div id="issue-breakdownContent"></div>';
@@ -1312,14 +2080,19 @@
                 if (!fuse) return null; // 信号给调用方使用 fallback
 
                 var resultMap = {};  // { itemIndex: { item, scores: [], maxScore, matchIndices: {字段: [[s,e],...]} } }
+                // 【2026-12-16 性能】一次建索引映射，替代每个命中都做 data.indexOf(hit.item)（O(n²)）。
+                //   Fuse 6 的 hit.refIndex 可直接用，但先校验它指向的仍是同一对象，避免索引与数据错位。
+                var _idxMap = new Map();
+                for (var _di = 0; _di < data.length; _di++) _idxMap.set(data[_di], _di);
 
                 keywords.forEach(function(kw) {
                     if (!kw || kw.trim().length === 0) return;
                     try {
                         var hits = fuse.search(kw.trim());
                         hits.forEach(function(hit) {
-                            var idx = data.indexOf(hit.item);
-                            if (idx === -1) return;
+                            var idx = (typeof hit.refIndex === 'number' && data[hit.refIndex] === hit.item)
+                                ? hit.refIndex : _idxMap.get(hit.item);
+                            if (idx === undefined || idx === -1) return;
                             if (!resultMap[idx]) {
                                 resultMap[idx] = { item: hit.item, scores: [], maxScore: 0, matchIndices: {} };
                             }
@@ -1627,8 +2400,15 @@
                     if (!Array.isArray(imported)) throw new Error('JSON 数据必须是数组');
                     if (imported.length === 0) throw new Error('JSON 文件无有效数据');
                     // 规范化字段（兼容不同命名）—— 6列标准: 性质 | 时间 | 类别 | 问题描述 | 规章依据 | 单位
-                    const normalized = imported.map(function(item){
+                    // 【2026-12-16 修复】必须给新记录预分配稳定 id（原实现不带 id，IndexedDB 自增后内存里仍无 id，
+                    //   刷新前后 id 变化 ⇒ 风险覆盖/整改状态按 issueKey('i'+id) 关联全部失联）。
+                    //   与 Excel 导入同口径：取「当前最大 id 与当前时间」的较大者作起点，逐条递增。
+                    var _jBaseId = Date.now(), _jMaxId = 0;
+                    dataCache.forEach(function (x) { var n = Number(x && x.id); if (isFinite(n) && n > _jMaxId) _jMaxId = n; });
+                    if (_jMaxId + 1 > _jBaseId) _jBaseId = _jMaxId + 1;
+                    const normalized = imported.map(function(item, _jIdx){
                         var norm = {
+                            id: (item.id !== undefined && item.id !== null && item.id !== '') ? item.id : (_jBaseId + _jIdx),
                             '性质': item['性质'] || item.xingzhi || item['问题库性质'] || item['等级'] || item['级别'] || item.level || '',
                             datetime: item.datetime || item['时间'] || item['日期'] || item.date || new Date().toLocaleString('zh-CN'),
                             category: item.category || item['类别'] || item['专业'] || item['项目'] || '待分类',
@@ -1852,12 +2632,23 @@
 
             // ========== 相关性反馈闭环 ==========
             // 用「问题描述」作稳定键（同一条问题描述即同一问题），反馈存入 localStorage 供排序加权
+            // 【2026-12-16 性能】内存缓存一次，避免渲染每张卡片与排序比较器反复 JSON.parse(localStorage)。
+            //   标记反馈（issueMarkRelevance）后同步更新缓存。
+            var _issueFeedbackMap = null;
+            function issueFeedbackMapLoad() {
+                if (_issueFeedbackMap) return _issueFeedbackMap;
+                var m = {};
+                try { m = JSON.parse(localStorage.getItem('issue_feedback') || '{}'); } catch (e) { m = {}; }
+                if (!m || typeof m !== 'object') m = {};
+                _issueFeedbackMap = m;
+                return m;
+            }
             function issueFeedbackKey(item) { return (item.content || '').trim(); }
             function issueGetFeedback(item) {
-                try { const m = JSON.parse(localStorage.getItem('issue_feedback') || '{}'); return m[issueFeedbackKey(item)] || ''; } catch (e) { return ''; }
+                try { var m = issueFeedbackMapLoad(); return m[issueFeedbackKey(item)] || ''; } catch (e) { return ''; }
             }
             function issueFeedbackScore(item) {
-                try { const m = JSON.parse(localStorage.getItem('issue_feedback') || '{}'); const v = m[issueFeedbackKey(item)]; return v === 'good' ? 1 : v === 'bad' ? -1 : 0; } catch (e) { return 0; }
+                try { var m = issueFeedbackMapLoad(); var v = m[issueFeedbackKey(item)]; return v === 'good' ? 1 : v === 'bad' ? -1 : 0; } catch (e) { return 0; }
             }
             // 按时间倒序为主（最近在前），时间相同时再按反馈/匹配率/模糊分
             function issueApplyFeedbackSort(results) {
@@ -1883,7 +2674,7 @@
                 let m = {};
                 try { m = JSON.parse(localStorage.getItem('issue_feedback') || '{}'); } catch (e) {}
                 if (m[key] === type) delete m[key]; else m[key] = type; // 再次点同类型取消
-                try { localStorage.setItem('issue_feedback', JSON.stringify(m)); } catch (e) {}
+                try { localStorage.setItem('issue_feedback', JSON.stringify(m)); _issueFeedbackMap = m; } catch (e) {}
                 const goodBtn = card.querySelector('.result-content-header .btn-copy[title="相关/准确"]');
                 const badBtn = card.querySelector('.result-content-header .btn-copy[title="不相关/不准"]');
                 if (goodBtn) goodBtn.classList.toggle('fb-good', m[key] === 'good');

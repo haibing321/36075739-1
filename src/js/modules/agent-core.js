@@ -1490,7 +1490,12 @@
       if (window.__agentToolsForceAll) return null;
       // ① 代码角色（前端开发）：只给最小集，不做业务意图召回（见上方说明）
       if (opts && opts.roleKey === 'frontend') {
-        var codeTools = TOOLS.filter(function (x) { return TOOLS_CODE_ROLE.indexOf(x.name) !== -1; });
+        // 【2026-12-16 修复】forceTools（如对话侧"联网模式"强制挂 web_search/web_fetch）
+        //   原实现提前 return 把它忽略了 ⇒ 代码角色开启联网时模型看不到联网工具。
+        var _cn = TOOLS_CODE_ROLE.slice();
+        if (opts && Array.isArray(opts.forceTools)) opts.forceTools.forEach(function (n) { if (_cn.indexOf(n) === -1) _cn.push(n); });
+        if (opts && opts.allowWeb === false) _cn = _cn.filter(function (n) { return n !== 'web_search' && n !== 'web_fetch'; });
+        var codeTools = TOOLS.filter(function (x) { return _cn.indexOf(x.name) !== -1; });
         try {
           window.__agentToolsPicked = codeTools.map(function (x) { return x.name; });
           window.__agentToolsPickInfo = { query: String(userText || '').slice(0, 40), role: 'frontend', hitGroups: 0, picked: codeTools.length, total: TOOLS.length };
@@ -1522,8 +1527,14 @@
   }
 
   function _toolsParam(userText, opts) {
-    // opts 可选：{ roleKey } —— 代码角色（frontend）时走最小集（见 _pickTools 顶部说明）
+    // opts 可选：{ roleKey, allowWeb } —— 代码角色（frontend）时走最小集（见 _pickTools 顶部说明）
     var list = (arguments.length > 0) ? (_pickTools(userText, opts) || TOOLS) : TOOLS;
+    // 【2026-12-16 修复】关闭联网开关（allowWeb === false）时，无论是命中意图还是全量兜底，
+    //   都不再向模型暴露 web_search/web_fetch —— 原实现只控"联网通道"，模型仍可经工具真实联网，
+    //   页脚却显示"联网：未启用"（事实错误 + 合规风险）。
+    if (opts && opts.allowWeb === false) {
+      list = list.filter(function (t) { return t.name !== 'web_search' && t.name !== 'web_fetch'; });
+    }
     return list.map(function(t) {
       // 【2026-10-14】把 whenNotToUse 追加进 description —— 模型只看得到 description/parameters，
       //   结构化字段不合并就等于没写给模型；wnuInline 的工具（负面规则已内联）不重复追加。
@@ -1880,7 +1891,11 @@
   var TOOL_LONG_STR_MAX = 8000;
   var TOOL_LONG_KEYS = {
     content: 1, text: 1, body: 1, clause: 1, ruleText: 1, fullText: 1,
-    summary: 1, 摘要: 1, 正文: 1, 全文: 1
+    summary: 1, 摘要: 1, 正文: 1, 全文: 1,
+    // 【2026-12-16 修复】实际工具返回的正文键大量是中文（get_issue_detail 的「问题描述/规章依据」、
+    //   handbook/accident 的「内容」、get_rule_detail 的「条款原文」等），原白名单不含它们 ⇒
+    //   "完整条款"实际到模型只剩 300 字。补齐这些语义正文键（仍受 12KB 总量约束）。
+    内容: 1, 问题描述: 1, 规章依据: 1, 条款原文: 1
   };
   function _shrinkVal(v, key) {
     if (typeof v === 'string') {
@@ -1953,10 +1968,10 @@
    *   4xx（Key 错/参数错/不支持 tools）、「已手动停止」、**超时**都不重试 —— 超时不重试是因为
    *   已经等满 60s/180s，再等一轮对用户更糟，应由用户决定是否重来。
    */
-  async function _callLLM(messages, withTools) {
+  async function _callLLM(messages, withTools, opts) {
     var lastErr = null;
     for (var _tryNo = 1; _tryNo <= 2; _tryNo++) {
-      try { return await _callLLMOnce(messages, withTools); }
+      try { return await _callLLMOnce(messages, withTools, opts); }
       catch (e) {
         lastErr = e;
         if (!e || e.retryable !== true || _tryNo >= 2) throw e;
@@ -1967,7 +1982,7 @@
     throw lastErr;
   }
 
-  async function _callLLMOnce(messages, withTools) {
+  async function _callLLMOnce(messages, withTools, opts) {
     var apiKey = localStorage.getItem('ds_api_key_v1') || '';
     var apiUrl = window.dsGetApiUrl(); // v3.70：归一化（缺 https:// 时 fetch 会按相对路径打到本站 → 404）
     var model = localStorage.getItem('ds_model_v1') || 'deepseek-flash';
@@ -1994,15 +2009,23 @@
     //   此前这段循环写在 if(withTools) 块内 ⇒ 思考分级取不到文本 ⇒ auto 档恒落 high（建议②的根因之一）。
     var _lastUserText = '';
     for (var _qi = messages.length - 1; _qi >= 0; _qi--) {
-      if (messages[_qi] && messages[_qi].role === 'user' && typeof messages[_qi].content === 'string') {
-        _lastUserText = messages[_qi].content; break;
+      var _qm = messages[_qi];
+      if (!_qm || _qm.role !== 'user') continue;
+      if (typeof _qm.content === 'string') { _lastUserText = _qm.content; break; }
+      // 【2026-12-16 修复】带图片时首条 user 的 content 已被上面改成多模态数组
+      //   （[{type:'text',text:...}, {type:'image_url',...}]），原先只认字符串 ⇒ 取不到文本 ⇒
+      //   工具召回与思考分级都按"空问题"处理（退回全量工具 / high 档）。
+      if (Array.isArray(_qm.content)) {
+        var _tParts = _qm.content.map(function (x) { return (x && x.type === 'text') ? String(x.text || '') : ''; }).join(' ').trim();
+        if (_tParts) { _lastUserText = _tParts; break; }
       }
     }
     if (withTools) {
       // 【2026-10-06 工具按意图召回】用本轮**最后一条 user 消息**做意图匹配：
       //   命中 ⇒ 只挂「常驻核心 + 该组工具」（`__agentToolsPicked` 可核对）；
       //   未命中/无文本 ⇒ `_pickTools` 返回 null ⇒ `_toolsParam` 回退**全量**（不劣化）。
-      body.tools = _toolsParam(_lastUserText, { roleKey: (opts && opts.roleKey) || '' });
+      var _allowWeb = (opts && typeof opts.allowWeb === 'boolean') ? opts.allowWeb : (localStorage.getItem('ds_web_search') === '1');
+      body.tools = _toolsParam(_lastUserText, { roleKey: (opts && opts.roleKey) || '', allowWeb: _allowWeb });
     }
     // 思考模式：跟随设置页开关（默认开）。开启后思维链占用生成预算、首 token 明显变慢，
     // 且 temperature 不再生效（官方行为）。非 DeepSeek 端点下该函数返回 {}，不会误传参数。
@@ -2451,7 +2474,7 @@
         break;
       }
       _emit({ phase: 'thinking', round: loop });
-      var assistantMsg = await _callLLM(messages, true);
+      var assistantMsg = await _callLLM(messages, true, opts);
       // 图片只在首轮注入：后续轮次继续带图会让视觉 token 按轮叠加（15 轮 = 15 倍成本）
       if (window.__agentVisionContent) window.__agentVisionContent = null;
       var toolCalls = assistantMsg.tool_calls;

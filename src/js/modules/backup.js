@@ -382,6 +382,8 @@
             window.showProgress(55, '正在收集术语库…');
             backup.modules.termLibrary = getLocal('patch_term_library_v2', []);
             backup.modules.memos = getLocal('railway_memo_v1', []);
+            // 【2026-12-16】覆盖统计导入的「单位机构清单」（应覆盖基准）—— 属配置，随备份走
+            try { backup.modules.covOrgs = getLocal('railway_issue_cov_orgs_v1', null); } catch(e) { errors.push('机构清单: ' + e.message); }
             // 【2026-09-21】智能体「长期目标」（agent_active_goals）原来不进任何备份清单 →
             //   换机/恢复后盯控目标整批丢失（同文件其它 localStorage 键都在清单里，属遗漏）。
             try { backup.modules.agentGoals = getLocal('agent_active_goals', []); } catch(e) { errors.push('智能体目标: ' + e.message); }
@@ -888,6 +890,12 @@
                 _setRestoreProgress(70, '正在恢复术语库…');
                 if (bm.termLibrary) localStorage.setItem('patch_term_library_v2', JSON.stringify(bm.termLibrary));
                 if (bm.memos) localStorage.setItem('railway_memo_v1', JSON.stringify(bm.memos));
+                // 【2026-12-16 修复】区分「备份里没有这个键」与「键为 null（导出端记录本机无自定义清单）」：
+                //   后者必须清掉本机旧清单，否则恢复后统计分母仍沿用旧机器的清单，与备份内容不一致。
+                if (Object.prototype.hasOwnProperty.call(bm, 'covOrgs')) {
+                    if (bm.covOrgs) localStorage.setItem('railway_issue_cov_orgs_v1', JSON.stringify(bm.covOrgs));
+                    else { try { localStorage.removeItem('railway_issue_cov_orgs_v1'); } catch (e) {} }
+                }
                 if (bm.agentGoals) localStorage.setItem('agent_active_goals', JSON.stringify(bm.agentGoals));   // 见导出端说明
                 _setRestoreProgress(75, '正在还原多媒体文件…');
                 if (Array.isArray(bm.diaryMedia)) {
@@ -982,7 +990,8 @@ window.clearAllGlobalData = function() {
         'railway_memo_v1', 'patch_term_library_v2', 'ds_conversations_v1',
         'ds_chat_history_v1', 'railway_rules_v1', 'railway_terms_custom',
         'patch_term_library_v1', 'attendance_v1',
-        'agent_active_goals', 'patch_term_library_empty'   // 【2026-09-21】智能体长期目标 + 术语库"已清空"标记（不清会把恢复后的词库继续压空）
+        'agent_active_goals', 'patch_term_library_empty',   // 【2026-09-21】智能体长期目标 + 术语库"已清空"标记（不清会把恢复后的词库继续压空）
+        'railway_issue_cov_orgs_v1'   // 【2026-12-16】覆盖统计导入的机构清单
     ];
     lsKeys.forEach(function(k) { try { localStorage.removeItem(k); } catch(e) {} });
     window.showProgress(30, '正在清空 IndexedDB 数据…');

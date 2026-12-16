@@ -420,6 +420,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 return { ok: false, error: '保存超时（20s）未确认写入；报告内容仍在对话里，可手动复制保存' };
             }
             var ok = saved !== false;
+            // 【2026-12-16 修复】保存成功后必须失效 KB/工具缓存：报告源是异步源，KB 已加载过 list 时
+            //   不会重新取数 ⇒ 智能体刚保存的报告立刻 kb_search 搜不到（且工具缓存还会继续返回旧结果）。
+            try {
+                if (ok && typeof window.dsInvalidateRagCache === 'function') window.dsInvalidateRagCache('reports');
+            } catch (e) {}
             return { ok: ok, message: ok ? '报告已保存' : '保存失败（可能是存储空间不足）', title: finalTitle };
         } catch(e) { return { ok: false, error: e.message }; }
     };

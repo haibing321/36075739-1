@@ -98,12 +98,12 @@
    * @returns {Promise<{ok:boolean, status?:number, data?:object, error?:string}>} 不抛异常
    */
   var _dsToolForm = -1;
-  async function _dsToolApiFetch(path, body, timeoutMs) {
+  async function _dsToolApiFetch(path, body, timeoutMs, signal) {
     var urls = _dsToolUrls(path), last = null;
     var order = (_dsToolForm === 1) ? [urls[1], urls[0]] : urls;
     var candidates = (_dsToolForm === -1) ? order : order.slice(0, 1);   // 已确认形态 ⇒ 只打一种
     for (var u = 0; u < candidates.length; u++) {
-      last = await _dsToolPost(candidates[u], body, timeoutMs);
+      last = await _dsToolPost(candidates[u], body, timeoutMs, signal);
       if (last && last.ok) { _dsToolForm = (candidates[u] === urls[0]) ? 0 : 1; return last; }
       // 只有 404 才换形态（＝这层路径在对方网关上不存在）；401/429/超时换地址没有意义
       if (last && last.status === 404 && u < candidates.length - 1) continue;
@@ -112,14 +112,22 @@
     return last || { ok: false, error: 'no-endpoint' };
   }
   /** 单次 POST（取 Key、429 指数退避 2 次、错误体解析） */
-  async function _dsToolPost(url, body, timeoutMs) {
+  async function _dsToolPost(url, body, timeoutMs, signal) {
     var key = '';
     try { key = localStorage.getItem('ds_api_key_v1') || ''; } catch (e) {}
     if (!key) return { ok: false, error: 'no-key' };
     var maxRetry = 2;
     for (var i = 0; i <= maxRetry; i++) {
+      // 【2026-12-16 第二轮】外部 AbortSignal（工具超时/用户停止）：中止 fetch 且不再重试，
+      //   原实现只有每次尝试自己的 timeout，外层超时后请求仍在后台跑并可能继续重试。
+      if (signal && signal.aborted) return { ok: false, error: 'aborted' };
       var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
       var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, timeoutMs || 15000) : null;
+      var onExtAbort = null;
+      if (signal && ctrl && typeof signal.addEventListener === 'function') {
+        onExtAbort = function () { try { ctrl.abort(); } catch (e) {} };
+        signal.addEventListener('abort', onExtAbort, { once: true });
+      }
       try {
         var resp = await fetch(url, {
           method: 'POST',
@@ -128,7 +136,6 @@
           signal: ctrl ? ctrl.signal : undefined,
           credentials: 'omit'
         });
-        if (timer) clearTimeout(timer);
         if (resp.status === 429 && i < maxRetry) {           // 限流：指数退避后重试
           await new Promise(function (r) { setTimeout(r, 500 * Math.pow(2, i)); });
           continue;
@@ -151,8 +158,13 @@
         try { data = await resp.json(); } catch (e) { return { ok: false, error: '返回不是 JSON' }; }
         return { ok: true, status: resp.status, data: data };
       } catch (e) {
-        if (timer) clearTimeout(timer);
+        if (signal && signal.aborted) return { ok: false, error: 'aborted' };
         if (i >= maxRetry) return { ok: false, error: (e && e.name === 'AbortError') ? 'timeout' : ((e && e.message) || String(e)) };
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (onExtAbort && signal && typeof signal.removeEventListener === 'function') {
+          try { signal.removeEventListener('abort', onExtAbort); } catch (e) {}
+        }
       }
     }
     return { ok: false, error: 'unknown' };
@@ -189,9 +201,30 @@
    *   或模型定向读取（慢、只有摘录、计一次模型调用）；现在优先走这里拿**正文**，失败才退回模型通道。
    * @returns {Promise<{ok:boolean, text?:string, title?:string, chars?:number, channel?:string, error?:string}>} 不抛异常
    */
+  /** 【2026-12-16 第二轮】统一的私网/本机地址拦截（前端仅作体验层校验，最终仍依赖服务端/出口）。
+   *  补齐 IPv4 映射 IPv6、CGNAT 100.64/10、链路本地/私网 IPv6、云元数据域名与非法类型。 */
+  function _dsIsBlockedHost(host) {
+    var h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h) return true;
+    if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.azure.internal' || h === '169.254.169.254') return true;
+    if (/\.(local|internal|localdomain)$/.test(h)) return true;
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+      var p = h.split('.').map(Number);
+      if (p.some(function (x) { return !(x >= 0 && x <= 255); })) return true;
+      if (p[0] === 0 || p[0] === 10 || p[0] === 127 || (p[0] === 169 && p[1] === 254)) return true;
+      if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+      if (p[0] === 192 && p[1] === 168) return true;
+      if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;   // CGNAT
+      if (p[0] >= 224) return true;                                 // 组播/保留
+      return false;
+    }
+    if (h.indexOf(':') !== -1) return true;   // IPv6 字面量（含 ::1 / ::ffff:x / fe80:: / fc00::）一律不抓
+    return false;
+  }
   window.__dsToolFetchUrl = async function (url, opts) {
     var u = String(url || '').trim().replace(/#.*$/, '');
     if (!/^https?:\/\//i.test(u)) return { ok: false, error: 'bad-url' };
+    try { if (_dsIsBlockedHost(new URL(u).hostname)) return { ok: false, error: 'blocked-host' }; } catch (e) { return { ok: false, error: 'bad-url' }; }
     opts = opts || {};
     var r = await _dsToolApiFetch('/v1/tools/fetch', { url: u }, opts.timeoutMs || 15000);
     if (!r || !r.ok) return { ok: false, error: (r && (r.message || r.error)) || 'fetch-failed' };
@@ -227,12 +260,15 @@
           dateFrom: { type: 'string', description: '起始日期 YYYY-MM-DD(可选)' },
           dateTo: { type: 'string', description: '截止日期 YYYY-MM-DD(可选)' },
           nature: { type: 'string', enum: ['A类', 'B类', 'C类', '红线'], description: '问题性质筛选：A类/B类/C类/红线(可选)' },
-          limit: { type: 'integer', default: 35, description: '引用典型问题条数，默认35（用户要求更多时加大 limit 即可，不封顶）' }
+          limit: { type: 'integer', default: 35, description: '引用典型问题条数，默认35，上限200（需要全量统计用 count_issues）' }
         },
         required: ['keyword']
       },
       handler: async function(args) {
-        var res = window._agentGetIssues(args.keyword || '', args.unit || '', args.category || '', args.limit || 35, args.dateFrom || '', args.dateTo || '', args.nature || '');
+        // 【2026-12-16 第二轮】limit 上限 200：原来"不封顶"可被模型传 40000，
+        //   先对全量数据建表并构造全部对象、再事后裁到 50 条，主线程白跑且超时也无法打断。
+        var _lim = Math.min(Math.max(parseInt(args.limit, 10) || 35, 1), 200);
+        var res = window._agentGetIssues(args.keyword || '', args.unit || '', args.category || '', _lim, args.dateFrom || '', args.dateTo || '', args.nature || '');
         var all = res.items;
         var full = [];
         try { if (typeof window.getIssueData === 'function') full = window.getIssueData(); } catch(e) {}
@@ -891,7 +927,7 @@
         },
         required: ['query']
       },
-      handler: async function(args) {
+      handler: async function(args, ctx) {
         var q = String(args.query || '').trim();
         if (!q) return { error: '缺少 query（要研究的问题）' };
         var topK = Math.min(Math.max(parseInt(args.topK, 10) || 4, 1), 6);
@@ -937,7 +973,7 @@
             window.__agentPhase('research', '正在补充外部理论检索…');
             // ① 新通道 Search REST（有明文链接 ⇒ 引用可核验）—— 用户口径「尽量用新功能，除非效益明显下降」
             var _extOk = false, _restErr = '';
-            var _sr = await _dsToolApiFetch('/v1/tools/search', { query: String(q).slice(0, 128), count: 3 }, 15000);
+            var _sr = await _dsToolApiFetch('/v1/tools/search', { query: String(q).slice(0, 128), count: 3 }, 15000, ctx && ctx.signal);
             if (_sr && _sr.ok) {
               var _arr = (_sr.data && _sr.data.results) || [];
               _arr = Array.isArray(_arr) ? _arr.filter(function(x) { return x && x.url; }) : [];
@@ -1096,7 +1132,7 @@
         },
         required: ['query']
       },
-      handler: async function(args) {
+      handler: async function(args, ctx) {
         var q = String(args.query || '').trim();
         if (!q) return { ok: false, error: '缺少 query（搜索词）' };
         q = q.slice(0, 128);
@@ -1106,7 +1142,7 @@
 
         // ① 官方 Search REST：返回明文 url + summary（可以据此挑链接再 fetch）
         var body = { query: q, count: count, need_content: needContent };
-        var r = await _dsToolApiFetch('/v1/tools/search', body, 15000);
+        var r = await _dsToolApiFetch('/v1/tools/search', body, 15000, ctx && ctx.signal);
         if (r && r.ok) {
           // 容错取结果数组：兼容 {results:[…]} 与 {data:{results:[…]}} 两种包一层/两层的返回体
           var list = (r.data && (r.data.results || (r.data.data && r.data.data.results))) || [];
@@ -1197,7 +1233,7 @@
         },
         required: ['url']
       },
-      handler: async function(args) {
+      handler: async function(args, ctx) {
         var u = String(args.url || '').trim();
         if (!/^https?:\/\//i.test(u)) return { ok: false, error: '只支持 http/https 网址（用户没给链接时不要调用本工具）' };
         // 去掉 #锚点：抓取服务按整页取，片段既无意义又可能拖慢命中
@@ -1206,9 +1242,8 @@
         var host = '';
         try { host = new URL(u).hostname.toLowerCase(); } catch (e) { return { ok: false, error: '网址格式不正确' }; }
         // 拒绝本机/私网：服务端同样返回 404，浏览器端先拦一道，别让它变成内网探测器
-        if (/^(localhost|127\.|0\.0\.0\.0|\[?::1\]?$)/.test(host)
-          || /^10\./.test(host) || /^192\.168\./.test(host)
-          || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || /^169\.254\./.test(host)) {
+        // 【2026-12-16 第二轮】改用统一 _dsIsBlockedHost（补 IPv6 映射/CGNAT/元数据域名等绕过）
+        if (_dsIsBlockedHost(host)) {
           return { ok: false, error: '不允许读取本机/内网地址' };
         }
         var cap = Math.min(Math.max(parseInt(args.maxChars, 10) || 12000, 500), 20000);
@@ -1222,7 +1257,7 @@
         //   ⚠️ 服务端**不认 max_chars**（传 800 仍回 1108 字）⇒ 截断只能本地做。
         //   ⚠️ 部分站点禁止抓取 / 需登录 ⇒ 404 "failed to fetch URL"；此时转 ② 而不是报"网络错误"。
         if (window.__agentPhase) window.__agentPhase('web_fetch', '正在读取网页正文…');
-        var rf = await _dsToolApiFetch('/v1/tools/fetch', { url: u }, 18000);
+        var rf = await _dsToolApiFetch('/v1/tools/fetch', { url: u }, 18000, ctx && ctx.signal);
         if (rf && rf.ok) {
           var jd = rf.data || {};
           var rawBody = String(jd.content || '');
@@ -1526,6 +1561,26 @@
     } catch (e) { return null; }
   }
 
+  /** 【2026-12-16 第二轮】受控并发池：同一轮模型返回的多个 tool_calls 不再无限并发
+   *  （原 Promise.all 全量同时执行，网络/写库/导出类一起打出去），结果仍按原索引顺序返回。 */
+  async function _agentMapPool(items, limit, fn) {
+    var arr = Array.isArray(items) ? items : [];
+    var out = new Array(arr.length), next = 0;
+    var n = Math.max(1, Math.min(limit || 4, arr.length || 1));
+    async function worker() {
+      while (true) {
+        var i = next++;
+        if (i >= arr.length) return;
+        try { out[i] = await fn(arr[i], i); }
+        catch (e) { out[i] = { __err: e }; }
+      }
+    }
+    var ws = [];
+    for (var k = 0; k < n; k++) ws.push(worker());
+    await Promise.all(ws);
+    return out;
+  }
+
   function _toolsParam(userText, opts) {
     // opts 可选：{ roleKey, allowWeb } —— 代码角色（frontend）时走最小集（见 _pickTools 顶部说明）
     var list = (arguments.length > 0) ? (_pickTools(userText, opts) || TOOLS) : TOOLS;
@@ -1812,17 +1867,24 @@
       _attempts++;
       _timedOut = false;
       var _timer = null;
+      // 【2026-12-16 第二轮】真正的超时/停止取消：工具获得 AbortSignal，超时或用户点停止时
+      //   中止底层 fetch（网络类工具）；原 Promise.race 只是"不再等"，后台请求仍继续跑并可能重试。
+      var _tCtrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      window.__agentActiveToolCtrl = _tCtrl;
+      function _clearToolCtrl() { try { if (window.__agentActiveToolCtrl === _tCtrl) window.__agentActiveToolCtrl = null; } catch (e) {} }
       try {
         var result = await Promise.race([
-          Promise.resolve(tool.handler(params || {})),
+          Promise.resolve(tool.handler(params || {}, { signal: _tCtrl ? _tCtrl.signal : undefined })),
           new Promise(function(_, rej) {
             _timer = setTimeout(function() {
               _timedOut = true;
+              try { if (_tCtrl) _tCtrl.abort(); } catch (e) {}
               rej(new Error('工具执行超时：' + toolName));
             }, _limit);
           })
         ]);
         if (_timer) clearTimeout(_timer);
+        _clearToolCtrl();
         _stopTick();
         // 【修复·成功判定失真】工具 handler 大量用**返回值**表达失败而不是 throw
         //   （{ok:false} / {error:'…'} / total:0 + note），而此前这里只把 throw 当失败 ⇒
@@ -1856,6 +1918,7 @@
         return _withKbNote(_out);
       } catch(e) {
         if (_timer) clearTimeout(_timer);
+        _clearToolCtrl();
         _lastErr = (e && e.message) ? e.message : String(e || '未知错误');
         if (_timedOut) break;                                   // 超时不重试
         if (_attempts > _retry) break;                          // 已达重试上限
@@ -2116,6 +2179,26 @@
   //        {phase:'tool-start', tools:[名]} 本轮工具开始执行 / {phase:'tool-done', step} 单个工具完成 /
   //        {phase:'answer', content} 最终回答
   window._agentRun = async function(userMessage, visionContent, opts) {
+    // 【2026-12-16 第二轮】先判忙、先取锁，再写本轮全局状态：
+    //   原实现先改 __agentWriteIntent/__agentVisionContent，再检查忙标 ⇒ 被拒绝的并发请求
+    //   也能翻转正在运行任务的写库授权 / 清掉它等待注入的图片。
+    //   密钥预检放最前：未配置直接返回（不占锁、不改任何全局状态）。
+    if (!localStorage.getItem('ds_api_key_v1')) {
+      return { messages: [{ role: 'assistant', content: '⚠️ 尚未配置 API Key，请先在「设置 → 智能助手」中填写 DeepSeek API Key，再使用智能体。' }], taskId: null };
+    }
+    var _busyNow = Date.now();
+    if (window.__agentBusyUntil && window.__agentBusyUntil > _busyNow) {
+      var _busyErr = new Error('已有一个智能体任务正在运行，请等它完成或先点「⏹ 停止」再发起新任务。');
+      _busyErr.agentBusy = true;
+      throw _busyErr;
+    }
+    var _agentDeadlineMs = (typeof window.__agentDeadlineMs === 'number' && window.__agentDeadlineMs > 0)
+      ? window.__agentDeadlineMs : 8 * 60 * 1000;
+    window.__agentBusyUntil = _busyNow + _agentDeadlineMs + 30 * 1000;
+    window.__agentRunToken = (window.__agentRunToken || 0) + 1;
+    var _runToken = window.__agentRunToken;
+    window.__agentActiveToken = _runToken;   // 归属令牌：收尾只释放自己的状态
+    function _runStopped() { return window.__agentRunToken !== _runToken; }
     // 【优化·安全护栏】判定本轮用户是否**明确要求写入**（决定写库类工具是否免确认）。
     //   为什么要它：写日志/存报告此前只靠 TOOL_META.whenNotToUse 的提示词约束，而提示词不是护栏 ——
     //   模型误判一次就会往日志/资料库里写脏数据，且写库不重试不缓存、事后难追。
@@ -2137,10 +2220,7 @@
         window.__agentVisionContent = null;
       }
     } catch (e) {}
-    // B#9: 密钥预检，未配置直接返回友好提示，避免白跑 ReAct 循环
-    if (!localStorage.getItem('ds_api_key_v1')) {
-      return { messages: [{ role: 'assistant', content: '⚠️ 尚未配置 API Key，请先在「设置 → 智能助手」中填写 DeepSeek API Key，再使用智能体。' }], taskId: null };
-    }
+    // B#9: 密钥预检已在函数入口完成（先于取锁，不占锁也不改全局状态）。
     var taskId = 'agent_' + Date.now().toString(36);
     var taskRecord = {
       id: taskId,
@@ -2375,24 +2455,7 @@
     //   于是重复回车/换个入口再发 会并行跑两个 ReAct，而每个 run 都会递增全局令牌
     //   ⇒ 先启动的那个任务会被后启动者**莫名其妙中断**且没有任何提示（用户视角=答到一半没了）。
     //   现在：有个带兜底 TTL 的忙标（正常结束会立即清除；异常路径靠 TTL 自愈，不会永久卡死）。
-    var _busyNow = Date.now();
-    if (window.__agentBusyUntil && window.__agentBusyUntil > _busyNow) {
-      var _busyErr = new Error('已有一个智能体任务正在运行，请等它完成或先点「⏹ 停止」再发起新任务。');
-      _busyErr.agentBusy = true;
-      throw _busyErr;
-    }
-    // 【2026-10-08 体检修复·"任务被静默顶掉 / 结果不对"】忙标 TTL 与**整任务墙钟时限**对齐。
-    //   真因：轮数上限 15 × 单轮模型超时（思考模式 180s）最坏可达 **45 分钟**，而忙标 TTL 只有 15 分钟
-    //   ⇒ TTL 到期后第二个任务可以启动，且它会执行 `__agentRunToken++`，把先启动的任务**静默判成
-    //     "已手动停止"**（用户视角＝答到一半没了，且没有任何解释）。
-    //   现设整任务时限默认 8 分钟（可用 window.__agentDeadlineMs 覆盖），忙标 = 时限 + 30s 缓冲
-    //   ⇒ 只要任务在时限内，就不会被第二个任务的启动顶掉。
-    var _agentDeadlineMs = (typeof window.__agentDeadlineMs === 'number' && window.__agentDeadlineMs > 0)
-      ? window.__agentDeadlineMs : 8 * 60 * 1000;
-    window.__agentBusyUntil = _busyNow + _agentDeadlineMs + 30 * 1000;
-    window.__agentRunToken = (window.__agentRunToken || 0) + 1;
-    var _runToken = window.__agentRunToken;
-    function _runStopped() { return window.__agentRunToken !== _runToken; }
+    // 注：单飞锁 / 运行令牌已在函数入口获取（见顶部）；这里保留后续任务预算与耗时基准。
     // 【2026-09-21】工具执行**总预算**：单工具超时（最长 30s）+ 重试叠加，最坏情况一个任务能等到分钟级。
     //   这里给整轮任务一个工具总耗时上限（默认 120s，可 window.__agentToolBudgetMs 覆盖）：
     //   预算用完后**不再执行新工具**，按"未执行"回灌并请模型基于已有信息作答（避免用户干等）。
@@ -2580,12 +2643,21 @@
           continue;
         }
         var _roundT0 = Date.now();
-        var pending = toolCalls.map(function(tc) {
-          var a = {};
-          try { a = tc.function.arguments ? JSON.parse(tc.function.arguments) : {}; } catch(e) { a = {}; }
-          return _executeTool(tc.function.name, a).then(function(r) { return { tc: tc, args: a, res: r }; });
+        var _tasks = toolCalls.map(function(tc) {
+          return function() {
+            var a = {};
+            try { a = tc.function.arguments ? JSON.parse(tc.function.arguments) : {}; } catch(e) { a = {}; }
+            return _executeTool(tc.function.name, a).then(function(r) { return { tc: tc, args: a, res: r }; });
+          };
         });
-        var toolResults = await Promise.all(pending);
+        // 受控并发（默认 4）：避免一轮里 10+ 个工具同时打网络/写库；结果仍按 toolCalls 原顺序回灌
+        var toolResults = await _agentMapPool(_tasks, 4, function(fn) { return fn(); });
+        toolResults = toolResults.map(function(r, _idx) {
+          if (r && r.__err) {
+            return { tc: toolCalls[_idx], args: {}, res: { ok: false, tool: toolCalls[_idx].function.name, error: '工具调度异常：' + ((r.__err && r.__err.message) || r.__err) } };
+          }
+          return r;
+        });
         _toolSpent += (Date.now() - _roundT0);   // 计入总预算（含超时与重试耗时）
         for (var t = 0; t < toolResults.length; t++) {
           var tc = toolResults[t].tc;
@@ -2700,10 +2772,18 @@
     //   这也是"从一次性工具 → 成长型系统"的那一步：只解决"同轮内"的中途反思（见重复调用检测）不够，
     //   跨任务不留经验 ⇒ 同一个坑下次照踩。
     try { if (typeof window.runAgentReflection === 'function') window.runAgentReflection(taskRecord, userMessage); } catch (e) {}
-    // 收尾清理：图片内容（dataUrl）常驻内存直到下次任务 → 本轮结束立即释放
-    window.__agentVisionContent = null;
-    window.__agentProgress = null;   // 进度回传只在 run 期间有效（避免全局残留在别的调用上触发 UI 更新）
-    window.__agentBusyUntil = 0;     // 【2026-09-30】正常收尾：释放单飞锁（异常路径由 15 分钟兜底 TTL 自愈）
+    // 收尾清理：图片内容（dataUrl）常驻内存直到下次任务 → 本轮结束立即释放。
+    // 【2026-12-16 第二轮】只释放**属于自己**的全局状态：超时/停止后已启动新任务时，
+    //   旧任务收尾不能清掉新任务的忙标/进度/图片（原实现无条件置空）。
+    if (window.__agentActiveToken === _runToken) {
+      window.__agentVisionContent = null;
+      window.__agentProgress = null;   // 进度回传只在 run 期间有效（避免全局残留在别的调用上触发 UI 更新）
+      window.__agentBusyUntil = 0;     // 释放单飞锁（异常路径仍有 TTL 兜底）
+      window.__agentAbort = null;      // 下一次停止不会 abort 已完成的控制器
+      window.__agentWriteIntent = false;
+      window.__agentWriteAllowed = null;
+      window.__agentActiveToken = 0;
+    }
     return { messages: renderMsgs, taskId: taskId };
   };
 

@@ -418,7 +418,13 @@
                         // ⚠️ 必须校验形状：解析出 {} / null 时不拦，后面 dsConversations.find 会抛错并中断整个 dsInit
                         //（模型下拉、模式切换、下拉菜单全部不初始化）。
                         if (Array.isArray(parsed)) {
-                            dsConversations = parsed.filter(function (c) { return c && typeof c === 'object' && !Array.isArray(c); });
+                            dsConversations = parsed.filter(function (c) { return c && typeof c === 'object' && !Array.isArray(c); })
+                                // 【2026-12-16 第二轮】会话 id 会被拼进内联 onclick（备份恢复可携带任意字符串）⇒
+                                //   只接受安全字符集，非法 id 重新生成，避免存储型 XSS 读取 API Key。
+                                .map(function (c) {
+                                    if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(c.id || ''))) c.id = dsGenerateId();
+                                    return c;
+                                });
                         } else {
                             console.error('[doubao] 对话历史不是数组，按损坏处理');
                             _corrupt = true;
@@ -522,6 +528,13 @@
 
             // 新建对话
             window.dsNewChat = function(saveCurrent = true) {
+                // 【2026-12-16 第二轮】流式生成期间禁止新建：否则 dsHistory 被替换，正在写入的
+                //   闭包下标会落到新会话或 undefined，出现旧回答串到新对话/丢失。
+                if (dsStreaming) {
+                    if (window.showToast) window.showToast('正在生成回答，请先点击「停止生成」再新建对话', false, 3000);
+                    else alert('正在生成回答，请先点击停止生成再新建对话');
+                    return;
+                }
                 // 保存当前对话（如果有内容）
                 if (saveCurrent && dsCurrentConvId && dsHistory.length > 0) {
                     const currentConv = dsConversations.find(c => c.id === dsCurrentConvId);
@@ -604,7 +617,13 @@
 
             // 删除对话
             window.dsDeleteConv = function(convId, event) {
-                event.stopPropagation();
+                if (event && event.stopPropagation) event.stopPropagation();
+                // 【2026-12-16 第二轮】流式期间禁止删除（同新建对话：避免写入落到已被移除的会话）
+                if (dsStreaming) {
+                    if (window.showToast) window.showToast('正在生成回答，请先点击「停止生成」再删除对话', false, 3000);
+                    else alert('正在生成回答，请先点击停止生成再删除对话');
+                    return;
+                }
                 if (!confirm('确定删除此对话？')) return;
                 
                 dsConversations = dsConversations.filter(c => c.id !== convId);
@@ -2756,7 +2775,11 @@
                     localStorage.setItem(DS_CURRENT_CONV_ID, dsCurrentConvId);
                     dsRenderHistoryList();
                 }
-                dsHistory.push({ role: 'user', content: finalText, displayText: displayText, visionContent: visionUserContent || undefined });
+                var _fileIdsNow = (_fileBlocks || []).map(function (x) { return x && x.file_id; }).filter(Boolean);
+                dsHistory.push({ role: 'user', content: finalText, displayText: displayText, visionContent: visionUserContent || undefined,
+                    // 【2026-12-16 第二轮】持久化服务端 file_id（体积小）：后续追问/刷新/重生成都还能引用同一份文档，
+                    //   原实现只放在本轮局部变量，第二问模型就"看不见文件"了。
+                    fileIds: _fileIdsNow.length ? _fileIdsNow : undefined });
                 dsRenderAll();
 
                 // 进入流式生成核心（重新生成复用）
@@ -2834,7 +2857,8 @@
                                         + _uBody.slice(0, 600)
                                         + '\n\n…（历史附件正文已压缩，省略 ' + (_uBody.length - 800) + ' 字；'
                                         + '如需其中细节，请让用户指明要看的部分或重新上传该文件，不要凭记忆编造附件内容）\n\n'
-                                        + _uBody.slice(-200)
+                                        + _uBody.slice(-200),
+                                    fileIds: m.fileIds || undefined
                                 };
                             }
                         }
@@ -3092,11 +3116,31 @@
                     // 【2026-11-23 P0】把历史里服务端联网留下的 server_tool_calls 原样带回请求体：
                     //   官方要求多轮时"pass the assistant message back with server_tool_calls unchanged"，
                     //   读过的页面才能从 signature 恢复进上下文。其它消息原样透传（含多模态数组）。
-                    ..._reqHist.map(function (m) {
+                    ..._reqHist.map(function (m, _reqIdx) {
                         if (m && m.role === 'assistant' && m.serverToolCalls && m.serverToolCalls.length) {
                             var _mKeep = { role: 'assistant', content: m.content || '', server_tool_calls: m.serverToolCalls };
                             if (m.reasoning) _mKeep.reasoning_content = m.reasoning;
                             return _mKeep;
+                        }
+                        // 【2026-12-16 第二轮】历史 user 若带服务端 file_id：重建为多模态文件块（仅协议字段），
+                        //   原实现把 displayText/visionContent/fileIds 整对象透传且历史轮不发 file 块。
+                        //   最后一条 user 仍由下方 _pendingFb 追加（兼容本轮上传/重新生成）。
+                        if (m && m.role === 'user') {
+                            var _isLastUserMsg = true;
+                            for (var _lui = _reqIdx + 1; _lui < _reqHist.length; _lui++) {
+                                if (_reqHist[_lui] && _reqHist[_lui].role === 'user') { _isLastUserMsg = false; break; }
+                            }
+                            var _uc = m.content;
+                            if (m.fileIds && m.fileIds.length && !_isLastUserMsg) {
+                                var _fparts = Array.isArray(_uc) ? _uc.slice() : [{ type: 'text', text: String(_uc || '') }];
+                                m.fileIds.forEach(function (_fid) {
+                                    if (!_fparts.some(function (p) { return p && p.type === 'file' && p.file_id === _fid; })) {
+                                        _fparts.push({ type: 'file', file_id: _fid });
+                                    }
+                                });
+                                _uc = _fparts;
+                            }
+                            return { role: 'user', content: _uc };
                         }
                         return m;
                     })
@@ -3116,12 +3160,27 @@
                 //   顺序放在多模态替换之后：图片走 image_url 块，文档走 file 块，两者可并存。
                 var _pendingFb = window.__dsPendingFileBlocks || [];
                 window.__dsPendingFileBlocks = null;
+                // 【2026-12-16 第二轮】重新生成 / 刷新后没有"本轮待注入文件块"时，从最后一条 user 的
+                //   持久化 fileIds 还原（否则 regenerate 再次请求同一文档时 file 块丢失）。
+                if (!_pendingFb.length) {
+                    for (var _lufi = _reqHist.length - 1; _lufi >= 0; _lufi--) {
+                        var _lum = _reqHist[_lufi];
+                        if (_lum && _lum.role === 'user') {
+                            if (Array.isArray(_lum.fileIds) && _lum.fileIds.length) {
+                                _pendingFb = _lum.fileIds.map(function (_fid) { return { type: 'file', file_id: _fid }; });
+                            }
+                            break;
+                        }
+                    }
+                }
                 if (_pendingFb.length && messages.length) {
                     for (var _mfi = messages.length - 1; _mfi >= 0; _mfi--) {
                         if (messages[_mfi].role !== 'user') continue;
                         var _mcNow = messages[_mfi].content;
                         var _mArrFb = Array.isArray(_mcNow) ? _mcNow.slice() : [{ type: 'text', text: String(_mcNow || '') }];
-                        _pendingFb.forEach(function (fb) { _mArrFb.push(fb); });
+                        _pendingFb.forEach(function (fb) {
+                            if (fb && fb.type === 'file' && !_mArrFb.some(function (x) { return x && x.type === 'file' && x.file_id === fb.file_id; })) _mArrFb.push(fb);
+                        });
                         messages[_mfi] = { role: 'user', content: _mArrFb };
                         break;
                     }
@@ -9101,6 +9160,11 @@ const BM25_POSTINGS_MAX_DOCS = 30000;
         try { window.__agentRunToken = (window.__agentRunToken || 0) + 1; } catch (_) {}
         if (window.__agentAbort && typeof window.__agentAbort.abort === 'function') {
           try { window.__agentAbort.abort(); } catch (_) {}
+        }
+        // 【2026-12-16 第二轮】同时中止在途工具请求，不等工具自己跑完（原实现停止只 abort LLM）
+        if (window.__agentActiveToolCtrl && typeof window.__agentActiveToolCtrl.abort === 'function') {
+          try { window.__agentActiveToolCtrl.abort(); } catch (_) {}
+          window.__agentActiveToolCtrl = null;
         }
         _agentRunning = false;
         var stopBtn = document.getElementById('ds-agent-stop');

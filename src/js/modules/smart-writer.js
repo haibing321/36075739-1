@@ -125,10 +125,14 @@
                 return _wrRetry(() => wrOpenDB().then(db => new Promise((res, rej) => {
                     const tx = db.transaction(store, 'readwrite');
                     const req = tx.objectStore(store).put(item);
-                    req.onsuccess = e => res(e.target.result);
-                    req.onerror   = e => rej(e.target.error);
-                    tx.oncomplete = () => console.log('[DB] 事务完成:', store);
-                    tx.onerror    = () => rej(tx.error);
+                    var _newKey = null;
+                    // 【2026-12-16 第二轮】改为等事务真正提交后才 resolve：原实现在 request.onsuccess
+                    //   就 resolve，随后事务因配额/中止失败时调用方已收到"成功"，造成假成功/数据丢失。
+                    req.onsuccess = e => { _newKey = e.target.result; };
+                    req.onerror   = e => rej(e.target.error || new Error('写入请求失败'));
+                    tx.oncomplete = () => { console.log('[DB] 事务完成:', store); res(_newKey); };
+                    tx.onerror    = () => rej(tx.error || new Error('事务失败'));
+                    tx.onabort    = () => rej(tx.error || new Error('事务被中止'));
                 })));
             }
 
@@ -3782,13 +3786,27 @@
                             reportType: parsed && parsed.reportType
                         });
                         var _repVersion = isModify ? wrNextVersion(window._wrModifyBaseVersion, window._wrModifyBaseTitle) : 1;
-                        savedId = await wrSaveReport({
-                            title: _repTitle,
-                            // ⚠️ 刻意**不带 id**：修改一律**另存为新记录**（原记录保留），版本号体现在题名「 Vn」上
-                            version: _repVersion,
-                            baseTitle: isModify ? wrStripVersionSuffix(window._wrModifyBaseTitle) : undefined,
-                            baseId: (isModify && window._wrModifyBaseId != null) ? window._wrModifyBaseId : undefined,
-                            category: isModify ? (window._wrModifyCategory || 'other') : (template && template.category ? template.category : parsed.reportType),
+                        // 【2026-12-16 第二轮】重新生成：覆盖原报告记录，不再每点一次就新增一条同题历史报告。
+                        var _regenOld = null;
+                        if (isRegenerate && window._wrRegenTargetId != null) {
+                            try {
+                                _regenOld = await wrDbGet(WR_RPT_STORE, window._wrRegenTargetId);
+                                if (!_regenOld) {
+                                    const _rrAll = await wrDbGetAll(WR_RPT_STORE);
+                                    _regenOld = (_rrAll || []).filter(function (x) { return x && String(x.id) === String(window._wrRegenTargetId); })[0] || null;
+                                }
+                            } catch (e) { _regenOld = null; }
+                        }
+                        var _repObj = {
+                            title: (_regenOld && _regenOld.title) ? _regenOld.title : _repTitle,
+                            // ⚠️ 非重新生成/修改一律**不带 id**：修改另存为新记录（原记录保留），版本号体现在题名「 Vn」上
+                            version: (_regenOld && _regenOld.version > 0) ? _regenOld.version : _repVersion,
+                            baseTitle: (_regenOld && _regenOld.baseTitle) ? _regenOld.baseTitle
+                                : (isModify ? wrStripVersionSuffix(window._wrModifyBaseTitle) : undefined),
+                            baseId: (_regenOld && _regenOld.baseId != null) ? _regenOld.baseId
+                                : ((isModify && window._wrModifyBaseId != null) ? window._wrModifyBaseId : undefined),
+                            category: (_regenOld && _regenOld.category) ? _regenOld.category
+                                : (isModify ? (window._wrModifyCategory || 'other') : (template && template.category ? template.category : parsed.reportType)),
                             query: enhancedQuery,
                             content: fullText,
                             materialCount: {
@@ -3804,7 +3822,7 @@
                                 sections: _wrSectionCheck ? (_wrSectionCheck.found + '/' + _wrSectionCheck.total) : ''
                             },
                             date: Date.now(),
-                            templateId: template ? template.id : null,
+                            templateId: (_regenOld && _regenOld.templateId != null) ? _regenOld.templateId : (template ? template.id : null),
                             sectionCheck: _wrSectionCheck ? {
                                 scope: _wrSectionCheck.scope || 'skeleton',
                                 missing: _wrSectionCheck.missing, found: _wrSectionCheck.found, total: _wrSectionCheck.total,
@@ -3813,7 +3831,10 @@
                             } : null,
                             qc: _wrQc || null,
                             source: 'smart-writer'
-                        });
+                        };
+                        if (_regenOld) _repObj.id = (_regenOld.id != null) ? _regenOld.id : window._wrRegenTargetId;
+                        savedId = await wrSaveReport(_repObj);
+                        if (isRegenerate) window._wrRegenTargetId = null;
                     } catch (saveErr) {
                         // 【修复 D4】保存失败不应静默：内容已在内存，提示用户可复制
                         console.error('报告保存失败:', saveErr);
@@ -3831,9 +3852,9 @@
                     try {
                         if (savedId != null) {
                             window._wrLastSavedId = savedId;
-                            // 【2026-10-01】记住"规范名 + 版本"，供「继续修改」接着递增（新版另存策略下用它当底稿）
-                            window._wrLastSavedTitle = wrStripVersionSuffix(_repTitle) || _repTitle;
-                            window._wrLastSavedVersion = _repVersion;
+                            // 【2026-12-16 第二轮】用实际落库的 title/version：重新生成覆盖旧报告时应保留旧题名/版本
+                            window._wrLastSavedTitle = wrStripVersionSuffix(_repObj.title) || _repObj.title;
+                            window._wrLastSavedVersion = _repObj.version;
                             // 继续修改的底稿指向**刚存这条**（baseId 只作版本链标记，不再用于覆盖原记录）
                             window._wrModifyBaseId = savedId;
                         }
@@ -3930,6 +3951,8 @@
                 while (_wrConvHistory.length && _wrConvHistory[_wrConvHistory.length - 1].role === 'assistant') _wrConvHistory.pop();
                 while (_wrConvHistory.length && _wrConvHistory[_wrConvHistory.length - 1].role === 'user') _wrConvHistory.pop();
                 document.getElementById('wr-query-input').value = (window._wrCurrentReportOrigQuery != null ? window._wrCurrentReportOrigQuery : q);
+                // 【2026-12-16 第二轮】标记本次重新生成的目标记录（保存时原地覆盖，不再新增重复报告）
+                window._wrRegenTargetId = (window._wrCurrentReportId != null) ? window._wrCurrentReportId : (window._wrLastSavedId != null ? window._wrLastSavedId : null);
                 wrGenerate(true);
             };
 

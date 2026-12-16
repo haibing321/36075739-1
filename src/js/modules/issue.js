@@ -1166,7 +1166,17 @@
                 var segs = s.split('~').map(function (x) { return x.trim(); }).filter(Boolean);
                 if (!segs.length) return 0;
                 if (segs.length === 1) return _covOrgMgrCounts.units[segs[0]] || 0;
-                if (segs.length === 2) return _covOrgMgrCounts.depts[segs[0] + '~' + segs[1]] || 0;
+                if (segs.length === 2) {
+                    var _k2 = segs[0] + '~' + segs[1];
+                    // ① 常规：单位~科室（无班组）
+                    if (Object.prototype.hasOwnProperty.call(_covOrgMgrCounts.depts, _k2)) return _covOrgMgrCounts.depts[_k2] || 0;
+                    // ② 【2026-12-16 第二轮】缺单位的「车间~班组」行：用 车间→单位 映射补全后再查统计 key，
+                    //    否则永远查不到，界面误显示"未覆盖"且删除时不做二次确认。
+                    var _d2u = issueBuildDept2Unit();
+                    var _owner = _d2u[segs[0]] || issueOrgOwnerOf(segs[0]);
+                    if (_owner) return _covOrgMgrCounts.teams[_owner + '~' + segs[0] + '~' + segs[1]] || 0;
+                    return 0;
+                }
                 // 规范化路径里「无班组」的科室会写成 单位~科室~科室，按科室条数统计
                 if (segs[2] === segs[1]) return _covOrgMgrCounts.depts[segs[0] + '~' + segs[1]] || 0;
                 return _covOrgMgrCounts.teams[segs[0] + '~' + segs[1] + '~' + segs[2]] || 0;

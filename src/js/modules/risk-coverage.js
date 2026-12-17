@@ -106,6 +106,7 @@
     var ISSUE_STATUS = ['待整改', '整改中', '已销号'];
 
     var _items = [], _checks = [], _states = {}, _ai = {}, _issueCache = [];
+    var _checkIdx = null;      // 风险id|月份 → 检查记录数组（按 key 取，避免每次 O(全部记录) 过滤）
     var _loaded = false, _busy = false;
     var _aiBusy = false;       // AI 匹配进行中（按钮置灰 + 防止重复点）
     var _keepPicked = null;    // AI 回来重绘录入窗时，暂存用户已勾选的记录 id
@@ -151,6 +152,26 @@
                 var req = d.transaction(store, 'readwrite').objectStore(store).put(obj);
                 req.onsuccess = function () { res(req.result); };
                 req.onerror = function () { rej(req.error || new Error('写入失败')); };
+            });
+        });
+    }
+    /* 单事务批量写（性能）：AI 批量提词/匹配一次要落 200 条结果，
+       逐条 dbPut = 200 个事务（实测 ~190ms 且放大手机端 I/O）；合并成一个事务后只提交一次。 */
+    function dbPutMany(store, objs) {
+        if (!objs || !objs.length) return Promise.resolve([]);
+        return openDB().then(function (d) {
+            return new Promise(function (res, rej) {
+                var tx = d.transaction(store, 'readwrite');
+                var st = tx.objectStore(store);
+                var keys = [];
+                for (var i = 0; i < objs.length; i++) {
+                    (function (req, idx) {
+                        req.onsuccess = function () { keys[idx] = req.result; };
+                    })(st.put(objs[i]), i);
+                }
+                tx.oncomplete = function () { res(keys); };
+                tx.onerror = function () { rej(tx.error || new Error('批量写入失败')); };
+                tx.onabort = function () { rej(tx.error || new Error('批量写入中止')); };
             });
         });
     }
@@ -237,19 +258,34 @@
            不会再冒出「接触」「触网」「缘子」这类噪声；
          · 短词被更长的命中词包含时剔除（留「绝缘子」，去「绝缘」）；
          · 词库未加载/被清空时返回空数组，由调用方决定是降级还是判无判据。 */
-    function libKeywords(text) {
-        var s = String(text || '');
-        if (!s.trim()) return [];
+    /* 术语库词条预归一（避免每次 libKeywords 都重新拆 809 条对象/字符串并去重）：
+       每条风险匹配要扫两遍词库（名称 + 检查内容），200 条风险 × 2 = 400 次 × 809 条。 */
+    var _libTermCache = { ref: null, len: -1, terms: [] };
+    function libTerms() {
         var lib = [];
         try { lib = (window.PATCH_TERM_LIBRARY || []); } catch (e) { lib = []; }
         if (!lib || !lib.length) return [];
-        var hits = [];
+        if (_libTermCache.ref === lib && _libTermCache.len === lib.length) return _libTermCache.terms;
+        var terms = [], seen = {};
         for (var i = 0; i < lib.length; i++) {
             var it = lib[i];
             var t = it && (it.term || it.name || (typeof it === 'string' ? it : ''));
             if (!t) continue;
             t = String(t).trim();
-            if (t.length < 2) continue;
+            if (t.length < 2 || seen[t]) continue;
+            seen[t] = 1; terms.push(t);
+        }
+        _libTermCache = { ref: lib, len: lib.length, terms: terms };
+        return terms;
+    }
+    function libKeywords(text) {
+        var s = String(text || '');
+        if (!s.trim()) return [];
+        var terms = libTerms();
+        if (!terms.length) return [];
+        var hits = [];
+        for (var i = 0; i < terms.length; i++) {
+            var t = terms[i];
             if (s.indexOf(t) >= 0) hits.push(t);
         }
         hits.sort(function (a, b) { return b.length - a.length; });
@@ -271,36 +307,48 @@
          src  = 'lib' 词库确认 / 'miss' 词库可用但两处都没有术语（⇒ 无判据）/ 'fallback' 词库未加载
          from = 'name' 全取风险名称 / 'mixed' 名称不足、检查内容补了词 / 'focus' 全取检查内容 / 'raw' 字面切词 / 'none' */
     var CRIT_MIN_KWS = 3;
+    /* 关键词结果缓存（性能）：同一条风险在 aggOf→matchIssues 与 critOf 里会各算一次
+       critKeywords（每次扫两遍 809 条术语库）；按风险对象缓存，字段变了（新对象/改词）自然失效。 */
+    var _critKwCache = new WeakMap();
     function critKeywords(risk) {
         if (!risk) return { kws: [], src: 'miss', from: 'none' };
-        /* 【2026-12-15 用户口径·人工调整优先】用户在录入窗里改过的关键词（risk.kws）优先于一切：
-           改词是"关联不准时的兜底手段"，保存后本地匹配/批判都按这批词重算，直到点「恢复自动」。 */
-        if (risk.kws && risk.kws.length) {
-            return { kws: risk.kws.slice(0, 12), src: 'custom', from: 'user' };
-        }
-        /* 【2026-12-15 用户口径·第一段】关键词其次用 **AI 提的词**（aiKws，已落库在风险条目上）：
-           由模型从「风险名称」提、不够 3 个再从「检查内容」补；提完交给本地做关键词匹配。
-           AI 提不出来时，才走下面的本地词库逻辑（保证离线/没配 Key 也能用）。 */
-        if (risk.aiKws && risk.aiKws.length) {
-            return { kws: risk.aiKws.slice(0, 12), src: 'ai', from: risk.aiKwsFrom || 'name' };
-        }
-        var byName = libKeywords(risk.name);
-        var byFocus = libKeywords(risk.focus);
-        if (byName.length >= CRIT_MIN_KWS) return { kws: byName, src: 'lib', from: 'name' };
-        // 名称不足 3 个 ⇒ 用检查内容的词补足（名称已有的不重复放，顺序上名称在前）
-        var merged = byName.slice(), seen = {}, added = false;
-        byName.forEach(function (w) { seen[w] = 1; });
-        for (var i = 0; i < byFocus.length && merged.length < CRIT_MIN_KWS; i++) {
-            if (!seen[byFocus[i]]) { seen[byFocus[i]] = 1; merged.push(byFocus[i]); added = true; }
-        }
-        if (merged.length) {
-            var from = !byName.length ? 'focus' : (added ? 'mixed' : 'name');
-            return { kws: merged, src: 'lib', from: from };
-        }
-        var n = 0;
-        try { n = (window.PATCH_TERM_LIBRARY || []).length || 0; } catch (e) { n = 0; }
-        if (!n) return { kws: focusKeywords(risk.focus || risk.name), src: 'fallback', from: 'raw' };
-        return { kws: [], src: 'miss', from: 'none' };
+        var sig = String(risk.name || '') + '\u0001' + String(risk.focus || '') + '\u0001'
+            + ((risk.kws && risk.kws.length) ? risk.kws.join('\u0002') : '') + '\u0001'
+            + ((risk.aiKws && risk.aiKws.length) ? (risk.aiKws.join('\u0002') + '|' + (risk.aiKwsFrom || '')) : '');
+        var cached = _critKwCache.get(risk);
+        if (cached && cached.sig === sig) return cached.v;
+        var res = (function () {
+            /* 【2026-12-15 用户口径·人工调整优先】用户在录入窗里改过的关键词（risk.kws）优先于一切：
+               改词是"关联不准时的兜底手段"，保存后本地匹配/批判都按这批词重算，直到点「恢复自动」。 */
+            if (risk.kws && risk.kws.length) {
+                return { kws: risk.kws.slice(0, 12), src: 'custom', from: 'user' };
+            }
+            /* 【2026-12-15 用户口径·第一段】关键词其次用 **AI 提的词**（aiKws，已落库在风险条目上）：
+               由模型从「风险名称」提、不够 3 个再从「检查内容」补；提完交给本地做关键词匹配。
+               AI 提不出来时，才走下面的本地词库逻辑（保证离线/没配 Key 也能用）。 */
+            if (risk.aiKws && risk.aiKws.length) {
+                return { kws: risk.aiKws.slice(0, 12), src: 'ai', from: risk.aiKwsFrom || 'name' };
+            }
+            var byName = libKeywords(risk.name);
+            var byFocus = libKeywords(risk.focus);
+            if (byName.length >= CRIT_MIN_KWS) return { kws: byName, src: 'lib', from: 'name' };
+            // 名称不足 3 个 ⇒ 用检查内容的词补足（名称已有的不重复放，顺序上名称在前）
+            var merged = byName.slice(), seen = {}, added = false;
+            byName.forEach(function (w) { seen[w] = 1; });
+            for (var i = 0; i < byFocus.length && merged.length < CRIT_MIN_KWS; i++) {
+                if (!seen[byFocus[i]]) { seen[byFocus[i]] = 1; merged.push(byFocus[i]); added = true; }
+            }
+            if (merged.length) {
+                var from = !byName.length ? 'focus' : (added ? 'mixed' : 'name');
+                return { kws: merged, src: 'lib', from: from };
+            }
+            var n = 0;
+            try { n = (window.PATCH_TERM_LIBRARY || []).length || 0; } catch (e) { n = 0; }
+            if (!n) return { kws: focusKeywords(risk.focus || risk.name), src: 'fallback', from: 'raw' };
+            return { kws: [], src: 'miss', from: 'none' };
+        })();
+        _critKwCache.set(risk, { sig: sig, v: res });
+        return res;
     }
     function focusKeywords(focus) {
         var s = String(focus || '').replace(/[，。、；：！？""''（）()【】\[\]\/\\\-—~·,.;:!?"']/g, ' ');
@@ -351,9 +399,17 @@
          · 关键词走「系统词库确认」（critKeywords：风险名称优先取，不足 3 个用检查内容补齐）；
          · **匹配率 > 50% 即自动关联**（本地关键词与 AI 置信度同一门槛），≤50% 只列出待人工确认。
        只返回台帐里真实存在的记录，不生成任何副本。 */
+    /* 本地匹配结果缓存：同一条风险同一月份、同一份台帐数组下，aggOf/critOf/录入窗/重绘
+       会反复调用 matchIssues（每次扫整个专业桶）；按风险对象缓存，台帐换数组或改词自然失效。 */
+    var _matchCache = new WeakMap();
     function matchIssues(risk, month) {
         if (!risk || !month) return { strong: [], weak: [] };
         var kws = critKeywords(risk).kws;
+        var kwKey = kws.join('\u0002');
+        var cached = _matchCache.get(risk);
+        if (cached && cached.month === month && cached.issueRef === _issueCache && cached.trade === risk.trade && cached.kwKey === kwKey) {
+            return cached.res;
+        }
         var strong = [], weak = [];
         // 单专业才走专业分桶（避免多专业要并多个桶）；多专业用全量桶 + 「任一命中」判定
         var tList = tradesOf(risk);
@@ -378,7 +434,9 @@
         });
         strong.sort(function (a, b) { return b.score - a.score; });
         weak.sort(function (a, b) { return b.score - a.score; });
-        return { strong: strong, weak: weak };
+        var res = { strong: strong, weak: weak };
+        _matchCache.set(risk, { month: month, issueRef: _issueCache, trade: risk.trade, kwKey: kwKey, res: res });
+        return res;
     }
 
     // ---------------------------------------------------------------- 数据装载
@@ -433,13 +491,18 @@
             var r = await Promise.all([dbAll(S_ITEMS), dbAll(S_CHECKS), dbAll(S_STATES), dbAll(S_AI)]);
             _items = (r[0] || []).sort(function (a, b) { return num(a.seq) - num(b.seq) || String(a.name).localeCompare(String(b.name), 'zh'); });
             _checks = r[1] || [];
+            _checkIdx = {};
+            _checks.forEach(function (c) {
+                var k = String(c.riskId) + '|' + (c.month || '');
+                (_checkIdx[k] = _checkIdx[k] || []).push(c);
+            });
             _states = {};
             (r[2] || []).forEach(function (s) { _states[s.k] = s; });
             _ai = {};
             (r[3] || []).forEach(function (x) { _ai[x.k] = x; });
             _loaded = true;
         } catch (e) {
-            _items = []; _checks = []; _states = {}; _ai = {};
+            _items = []; _checks = []; _states = {}; _ai = {}; _checkIdx = null;
             toast('风险覆盖数据读取失败：' + (e && e.message ? e.message : e), true);
         }
         refreshIssues();
@@ -450,6 +513,7 @@
         return null;
     }
     function checksOf(riskId, month) {
+        if (_checkIdx) return _checkIdx[String(riskId) + '|' + month] || [];
         return _checks.filter(function (c) { return String(c.riskId) === String(riskId) && c.month === month; });
     }
     function issueStatus(key) { var s = _states[key]; return s && s.status ? s.status : '待整改'; }
@@ -692,6 +756,8 @@
             });
 
             var AI_STRONG_TH = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.5;
+            // 【2026-12-16 用户口径】打开录入窗自动跑 AI 默认关闭（省调用）；工具栏勾选后才开启
+            var autoAiOn = !!(window.riskAiMatch && window.riskAiMatch.autoEnabled && window.riskAiMatch.autoEnabled());
             var rows = _items.filter(function (it) { return it.active !== false; }).map(function (it) {
                 var ag = aggOf(it, _st.month);
                 var aiA = aiOf(it.id, _st.month);
@@ -743,6 +809,7 @@
                 + LEVELS.filter(function (l) { return levels[l]; }).map(function (l) { return '<option value="' + esc(l) + '"' + (l === _st.level ? ' selected' : '') + '>' + esc(l) + '</option>'; }).join('')
                 + '</select>'
                 + '<label style="font-size:0.74rem;color:#475569;display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (_st.gap ? 'checked' : '') + ' onchange="riskCoverageSet(\'gap\',this.checked)">只看未达标</label>'
+                + '<label style="font-size:0.74rem;color:#475569;display:flex;align-items:center;gap:4px" title="默认关闭：打开录入窗不自动调用 AI；勾选后，打开录入窗且没有规则强匹配时自动跑一次 AI 匹配"><input type="checkbox" ' + (autoAiOn ? 'checked' : '') + ' onchange="riskCovSetAutoAi(this.checked)">自动 AI 匹配</label>'
                 + '<span class="rc-spacer"></span>'
                 + '<button class="rc-btn" style="border-color:#7c3aed;color:#7c3aed;background:#f5f3ff;' + (_aiBusy ? 'opacity:.55;cursor:wait' : '') + '" onclick="riskCovAiBatch()" title="用模型把本月全部风险与台帐记录做语义匹配">' + (_aiBusy ? '✨ 匹配中…' : '✨ AI 批量匹配') + '</button>'
                 + aiResultBtn
@@ -879,6 +946,11 @@
         else if (k === 'month') _st.month = /^\d{4}-\d{2}$/.test(String(v || '')) ? v : curMonth();
         else _st[k] = v || '';
         window.riskCoverageRender();
+    };
+    /* 【2026-12-16】自动 AI 匹配开关：默认关闭；勾选后才在打开录入窗（且无规则强匹配）时自动跑 AI */
+    window.riskCovSetAutoAi = function (on) {
+        if (window.riskAiMatch && window.riskAiMatch.setAuto) window.riskAiMatch.setAuto(!!on);
+        toast(on ? '已开启自动 AI 匹配（打开录入窗时自动调用）' : '已关闭自动 AI 匹配（打开录入窗不再自动调用）');
     };
 
     // ---------------------------------------------------------------- 弹窗骨架
@@ -1340,31 +1412,41 @@
         } finally { _aiBusy = false; }
     };
 
-    /** AI 提关键词（批量：全部在册风险逐条提词并落库；已有 AI 词的可跳过） */
+    /** AI 提关键词（批量：全部在册风险提词并落库；已有 AI 词的可跳过）
+        【2026-12-16 能效】改走 riskAiMatch.keywordsForItems 批量接口（10 条/次共享系统提示，
+        原来每条风险一次请求：200 条 = 200 次调用），落库合并为单事务。 */
     window.riskCovAiKeywordsBatch = async function () {
         await load();
         if (!_items.length) { toast('风险清单为空', true); return; }
         if (!window.riskAiMatch || !window.riskAiMatch.keywordsForItem) { toast('AI 模块未就绪，请刷新后重试', true); return; }
         if (_aiBusy) return;
         var list = _items.filter(function (it) { return it.active !== false; });
-        var ok = 0, fail = 0, skip = 0, firstErr = '';
+        var ok = 0, fail = 0, skip = 0, firstErr = '', updates = [];
         _aiBusy = true;
         try {
-            for (var i = 0; i < list.length; i++) {
-                var it = list[i];
-                if (it.aiKws && it.aiKws.length) { skip++; continue; }
-                var res = await window.riskAiMatch.keywordsForItem(it);
+            var targets = [];
+            list.forEach(function (it) { if (it.aiKws && it.aiKws.length) skip++; else targets.push(it); });
+            var batchFn = window.riskAiMatch.keywordsForItems;
+            var results = [];
+            if (typeof batchFn === 'function') {
+                var br = await batchFn(targets);
+                results = (br && br.list) || [];
+            } else {
+                for (var t0 = 0; t0 < targets.length; t0++) results.push(await window.riskAiMatch.keywordsForItem(targets[t0]));
+            }
+            for (var i = 0; i < targets.length; i++) {
+                var it = targets[i], res = results[i] || { ok: false, error: 'empty' };
                 if (!res.ok) {
                     fail++;
                     if (!firstErr) firstErr = res.error;
-                    if (res.error === 'no-key' || res.error === 'offline' || res.error === 'busy') break;  // 环境问题：不再空跑
                     continue;
                 }
-                await dbPut(S_ITEMS, Object.assign({}, it, {
+                updates.push(Object.assign({}, it, {
                     aiKws: res.kws, aiKwsFrom: res.from, aiKwsAt: nowStr(), updatedAt: nowStr()
                 }));
                 ok++;
             }
+            if (updates.length) await dbPutMany(S_ITEMS, updates);
             _loaded = false; await load(true); afterWrite();
             var msg = 'AI 提词完成：成功 ' + ok + ' 条' + (skip ? '，跳过已有 ' + skip + ' 条' : '') + (fail ? '，失败 ' + fail + ' 条' : '');
             if (fail && firstErr) msg += '（' + aiErrText(firstErr) + '）';
@@ -1490,13 +1572,15 @@
                 return;
             }
             var byItem = res.byItem || {};
+            var aiObjs = [];
             for (var i = 0; i < items.length; i++) {
                 var it = items[i], k = String(it.id) + '|' + month;
                 var arr = (byItem[it.id] || []).map(function (p) { return { key: p.key, conf: p.conf, reason: p.reason }; });
                 var obj = { k: k, riskId: it.id, month: month, pairs: arr, stats: res.stats, at: nowStr() };
-                await dbPut(S_AI, obj);   // 无命中的也写空数组：覆盖上一次的过期匹配
+                aiObjs.push(obj);   // 无命中的也写空数组：覆盖上一次的过期匹配
                 _ai[k] = obj;
             }
+            await dbPutMany(S_AI, aiObjs);
             afterWrite();
             toast('AI 匹配完成：命中 ' + res.pairs.length + ' 条（强 ' + (res.stats.strong || 0) + ' / 弱 ' + (res.stats.weak || 0) + '）');
             window.riskCoverageRender();

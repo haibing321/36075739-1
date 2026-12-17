@@ -85,7 +85,7 @@
            content="default-src 'self';
                    script-src 'self' https://cdnstatic.tencentcs.com 'unsafe-inline' 'unsafe-eval';
                    style-src 'self' 'unsafe-inline';
-                   connect-src 'self' https://api.deepseek.com https://api.open-meteo.com https://geocoding-api.open-meteo.com https://api.duckduckgo.com https://cdnjs.cloudflare.com https://open.bigmodel.cn https://dashscope.aliyuncs.com https://api.github.com https://r.jina.ai;
+                   connect-src 'self' https://api.deepseek.com https://api.open-meteo.com https://geocoding-api.open-meteo.com https://open.bigmodel.cn https://dashscope.aliyuncs.com https://api.github.com;
                    img-src 'self' blob: data: https:;
                    media-src 'self' blob: data: https:;
                    frame-src https:;
@@ -653,7 +653,7 @@
                         <button class="btn-add" id="issue-btnAdd" onclick="issueAddKeyword()">+ 添加关键词 (最多4个)</button>
                         <div class="search-actions">
                             <button class="btn btn-primary btn-lg" onclick="issueDoSearch()">🔍 智能搜索</button>
-                            <button class="btn btn-secondary btn-lg" onclick="issueShowStats()">📊 统计</button>
+                            <button class="btn btn-secondary btn-lg" onclick="issueShowStats()">📊 统计分析</button>
                             <button class="btn btn-secondary btn-lg" onclick="issueClearSearch()">重置</button>
                         </div>
                     </div>
@@ -670,10 +670,8 @@
                     <div id="issue-lowMatchResults" style="display:none;"></div>
                     <!-- 统计分析面板 -->
                     <div id="issue-statsPanel" style="display:none;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-top:12px;">
-                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-                            <!-- 【2026-12-05】面板标题不再叫「数据统计分析」：那已变成下方三个并列按钮之一，
-                                 这里只作为整个统计面板的总标题，避免同一个名字出现两次。 -->
-                            <span style="font-weight:700;font-size:0.95rem;color:var(--primary);">📊 检查数据统计</span>
+                        <div style="display:flex;align-items:center;justify-content:flex-end;margin-bottom:12px;">
+                            <!-- 【2026-12-16 用户口径】去掉面板总标题「📊 检查数据统计」，面板内只留三个并列视图按钮 -->
                             <button onclick="document.getElementById('issue-statsPanel').style.display='none'" style="background:none;border:none;font-size:1.1rem;cursor:pointer;color:#888;">✕</button>
                         </div>
                         <div id="issue-statsContent" style="display:flex;flex-wrap:wrap;gap:16px;"></div>
@@ -2172,7 +2170,7 @@
                     <section class="st-sec" data-sec="about">
                         <div class="st-group-title">版本</div>
                         <button id="check-update-btn" onclick="checkForUpdate()" class="st-btn">
-                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.92</span></span>
+                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.93</span></span>
                             <span id="check-update-arrow" class="st-btn-arrow">点击检查 →</span>
                         </button>
                         <div id="update-status" class="st-hint"></div>
@@ -2199,7 +2197,7 @@
                 <img src="icons/icon-192.png" alt="" width="36" height="36" style="flex-shrink:0;display:block;border-radius:9px;">
                 <div style="flex:1;min-width:0;">
                     <div style="font-weight:700;font-size:1.02rem;color:var(--primary);letter-spacing:.4px;">安监智能辅助系统</div>
-                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.92</span></div>
+                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.93</span></div>
                 </div>
                 <button onclick="var p=document.getElementById('about-panel');p.style.display='none';" class="btn-close" style="font-size:1.4rem;">✕</button>
             </div>
@@ -2280,22 +2278,23 @@
             <div style="margin-bottom:12px;">
                 <div style="font-weight:600;font-size:0.85rem;color:var(--primary);margin-bottom:6px;display:flex;align-items:center;gap:6px;">
                     <span>🆕</span>
-                    <span>v4.92 近期更新</span>
+                    <span>v4.93 近期更新</span>
                 </div>
                 <!-- 【2026-10-19 重排】条目与说明文字按原文恢复（不删细节），只把图标列等宽对齐，
                      让三条的正文左端落在同一条竖线上。 -->
                 <div style="display:flex;flex-direction:column;gap:6px;font-size:0.78rem;text-align:left;color:var(--text-secondary);line-height:1.7;">
                     <!-- 图标列用固定宽 1.2em 的 flex 子项对齐（不用 grid：A㉝ 按 div[style*="align-items:flex-start"] 统计条目数） -->
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📅</span><span><b>月度风险覆盖新增「本地批判」</b>：检查信息 → 月度风险检查覆盖的明细多一列结论（匹配充分 / 覆盖不足 / 关联无交集 / 漏关联 / 未覆盖 / 无判据），点开可看命中的关键词与证据强度；只作复核参考，不改覆盖率与发现问题数。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🔑</span><span><b>录入窗可直接看/改「引用关键词」</b>：关键词优先取风险名称（至少 3 个，不够从检查内容补），也可点「AI 提关键词」「AI 复核关联」（手动触发）；关联的问题不准时改词后保存，本地匹配按新词重算。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📥</span><span><b>风险清单导入更好用</b>：一条风险一栏（多专业与「各专业」都在同一条的「专业」栏），按专业筛选时命中任一专业就显示整条；表头写「检查内容」「检查重点」也能识别；Excel 复制的多行单元格不再错位。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">⚡</span><span><b>打开覆盖统计更快</b>：本月自动关联从逐条扫全台帐改为按专业分桶 + 建索引，200 条风险 × 3000 条台帐实测由约 4.2 秒降到约 0.1 秒；范围 / 应检查 / 已检查随关联到的问题自动同步。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📊</span><span><b>数据统计分析新增时间段筛选</b>：可选起止日期或用「全部 / 本月 / 本年 / 上一年」快捷按钮，指标卡、性质分布、类别排行、分组统计同步按所选时间段生效。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🏢</span><span><b>检查覆盖统计机构导入改为按一级单位追加覆盖</b>：文件 / 粘贴导入只替换本次涉及的一级单位，其它一级单位的机构原样保留；只写一级单位名时覆盖该单位下全部机构。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">⚡</span><span><b>月度风险覆盖与机构管理提速</b>：AI 批量提词 / 批量匹配按预算合并请求、落库改单事务、风险关键词与术语缓存；机构管理改虚拟滚动，上万条机构打开、新增、删除不再卡顿；「打开录入窗自动 AI 匹配」默认关闭，需在工具栏勾选才开启。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🔒</span><span><b>收紧联网白名单</b>：移除与业务无关的第三方域名（DuckDuckGo、cdnjs、r.jina.ai 及 api.openai.com 直连），离线门禁同步收紧。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🎬</span><span><b>视频嵌入默认不加载</b>：B 站 / 腾讯视频保持点击后再加载播放器，YouTube 改为外链卡片（不再嵌入 iframe）。</span></div>
                 </div>
             </div>
 
             <!-- 归档指针：原文案完整保留（含"如需查阅请联系开发者"），只压成一行细字，
                  不再做成灰底卡片，避免和上面的分组线重复。 -->
-            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.91 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
+            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.92 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
 
             <!-- 底部信息 -->
             <div style="padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:0.72rem;color:#9ca3af;">

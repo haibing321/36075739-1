@@ -295,9 +295,9 @@
                 } catch (e) { /* 解析失败时回落到字符串截取 */ }
                 return String(unit).split('~')[0].trim();
             }
-            function issueComputeBreakdown(dim) {
+            function issueComputeBreakdown(dim, rows) {
                 var counts = {};
-                dataCache.forEach(function(d) {
+                (rows || dataCache).forEach(function(d) {
                     var key = '';
                     if (dim === 'trade') key = d.unit ? extractTradeFromUnit(d.unit) : '未分类';
                     else if (dim === 'unit') key = d.unit ? issueUnitFirstSegment(d.unit) : '未分类';
@@ -306,6 +306,87 @@
                 });
                 return Object.entries(counts).sort(function(a, b) { return b[1] - a[1]; });
             }
+            // 【2026-12-16 用户口径】「📊 数据统计分析」支持按时间段筛选：
+            //   from/to 为 YYYY-MM-DD（空串 = 不限），作用于指标卡 / 性质分布 / 类别排行 / 分组统计 / 时间范围。
+            //   日期归一化按正则提取年月日（兼容 2026/12/16、2026年12月16日 等写法），避免格式差异漏筛。
+            var _statRange = { from: '', to: '' };
+            var _statDim = 'trade';
+            function issueStatPad2(n) { n = String(n); return n.length < 2 ? '0' + n : n; }
+            function issueStatDayKey(v) {
+                if (v == null || v === '') return '';
+                if (typeof v === 'number' || v instanceof Date) {
+                    var dt = new Date(v);
+                    if (isNaN(dt.getTime())) return '';
+                    return dt.getFullYear() + '-' + issueStatPad2(dt.getMonth() + 1) + '-' + issueStatPad2(dt.getDate());
+                }
+                var m = String(v).match(/(\d{4})\s*[-\/.年]\s*(\d{1,2})\s*[-\/.月]\s*(\d{1,2})/);
+                if (!m) return '';
+                return m[1] + '-' + issueStatPad2(m[2]) + '-' + issueStatPad2(m[3]);
+            }
+            function issueStatRangeActive() { return !!(_statRange.from || _statRange.to); }
+            function issueStatFilteredRows() {
+                if (!issueStatRangeActive()) return dataCache;
+                return dataCache.filter(function(d) {
+                    var day = issueStatDayKey(d && d.datetime);
+                    if (!day) return false;
+                    if (_statRange.from && day < _statRange.from) return false;
+                    if (_statRange.to && day > _statRange.to) return false;
+                    return true;
+                });
+            }
+            function issueStatQuickRange(key) {
+                var now = new Date(), y = now.getFullYear(), m = now.getMonth();
+                if (key === 'month') {
+                    var lastDay = new Date(y, m + 1, 0).getDate();
+                    return { from: y + '-' + issueStatPad2(m + 1) + '-01', to: y + '-' + issueStatPad2(m + 1) + '-' + issueStatPad2(lastDay) };
+                }
+                if (key === 'year') return { from: y + '-01-01', to: y + '-12-31' };
+                if (key === 'lastyear') return { from: (y - 1) + '-01-01', to: (y - 1) + '-12-31' };
+                return { from: '', to: '' };
+            }
+            function issueStatActiveRangeKey() {
+                if (!issueStatRangeActive()) return 'all';
+                var keys = ['month', 'year', 'lastyear'];
+                for (var i = 0; i < keys.length; i++) {
+                    var r = issueStatQuickRange(keys[i]);
+                    if (r.from === _statRange.from && r.to === _statRange.to) return keys[i];
+                }
+                return 'custom';
+            }
+            function issueSetActiveRangeBtn(key) {
+                document.querySelectorAll('.issue-range-btn').forEach(function(b) {
+                    var on = b.getAttribute('data-range') === key;
+                    b.style.background = on ? 'var(--primary)' : '#f8fafc';
+                    b.style.borderColor = on ? 'var(--primary)' : '#e2e8f0';
+                    b.style.color = on ? '#fff' : '#475569';
+                });
+            }
+            function issueStatRangeHtml() {
+                var bS = 'border:1px solid #e2e8f0;background:#f8fafc;color:#475569;border-radius:8px;padding:4px 10px;font-size:0.74rem;cursor:pointer';
+                return '<div id="issue-statRangeBar" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:10px 14px;margin-bottom:14px">'
+                    + '<span style="font-weight:700;font-size:0.82rem;color:#1e293b">📅 时间段：</span>'
+                    + '<input id="issue-statFrom" type="date" value="' + escapeHtml(_statRange.from || '') + '" onchange="issueStatRangeChange()" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.76rem;color:#334155">'
+                    + '<span style="color:#94a3b8;font-size:0.76rem">至</span>'
+                    + '<input id="issue-statTo" type="date" value="' + escapeHtml(_statRange.to || '') + '" onchange="issueStatRangeChange()" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.76rem;color:#334155">'
+                    + '<button class="issue-range-btn" data-range="all" onclick="issueStatRangeQuick(\'all\')" style="' + bS + '">全部</button>'
+                    + '<button class="issue-range-btn" data-range="month" onclick="issueStatRangeQuick(\'month\')" style="' + bS + '">本月</button>'
+                    + '<button class="issue-range-btn" data-range="year" onclick="issueStatRangeQuick(\'year\')" style="' + bS + '">本年</button>'
+                    + '<button class="issue-range-btn" data-range="lastyear" onclick="issueStatRangeQuick(\'lastyear\')" style="' + bS + '">上一年</button>'
+                    + '<span style="font-size:0.72rem;color:#94a3b8">留空表示不限；筛选对下方所有统计与分组生效</span>'
+                    + '</div>';
+            }
+            window.issueStatRangeChange = function() {
+                var f = document.getElementById('issue-statFrom'), t = document.getElementById('issue-statTo');
+                var from = f ? String(f.value || '').trim() : '';
+                var to = t ? String(t.value || '').trim() : '';
+                if (from && to && from > to) { var tmp = from; from = to; to = tmp; }
+                _statRange = { from: from, to: to };
+                window.issueRenderStatsMain(_statDim);
+            };
+            window.issueStatRangeQuick = function(key) {
+                _statRange = issueStatQuickRange(key || 'all');
+                window.issueRenderStatsMain(_statDim);
+            };
             function issueBreakdownChartHtml(title, entries, total) {
                 if (!entries.length) return '<div style="padding:20px;color:#94a3b8;text-align:center;">暂无数据</div>';
                 var max = entries[0][1];
@@ -328,10 +409,13 @@
                 // 分组图表是「📊 数据统计分析」视图内部的二级内容，容器与一级视图分开
                 var container = document.getElementById('issue-grpContent');
                 if (!container) return;
-                var entries = issueComputeBreakdown(dim);
-                var title = dim === 'trade' ? '🛠 按专业统计' : '🏢 按单位统计';
-                container.innerHTML = issueBreakdownChartHtml(title, entries, dataCache.length);
-                issueSetActiveDimBtn(dim);
+                // 【2026-12-16】分组统计同样受统计时间段筛选；保持当前维度（_statDim）
+                _statDim = (dim === 'unit' ? 'unit' : 'trade');
+                var rows = issueStatFilteredRows();
+                var entries = issueComputeBreakdown(_statDim, rows);
+                var title = _statDim === 'trade' ? '🛠 按专业统计' : '🏢 按单位统计';
+                container.innerHTML = issueBreakdownChartHtml(title, entries, rows.length);
+                issueSetActiveDimBtn(_statDim);
                 setTimeout(function() {
                     container.querySelectorAll('.stats-bar-fill').forEach(function(b, i) {
                         var w = b.getAttribute('data-w');
@@ -1191,6 +1275,98 @@
                 });
                 return list;
             }
+            /* 【2026-12-16 用户口径】机构清单导入改为「按一级单位追加覆盖」：
+               导入内容只替换其涉及的一级单位（路径首段），其它一级单位的机构原样保留；
+               若只写了「一级单位名」（无层级分隔符），则覆盖该一级单位下所有机构
+               （优先从当前清单取该单位的明细行，其次从上一年台账展开）。 */
+            function issueCovOrgUnitOf(path) {
+                var s = String(path || '').trim();
+                if (!s) return '';
+                return s.split('~')[0].trim();
+            }
+            function issueCovOrgExpandUnit(unit, year, oldRows) {
+                var u = String(unit || '').trim();
+                if (!u) return [];
+                var detailed = [], simple = [], seen = {};
+                var pushTo = function (arr, p) {
+                    if (!p || seen[p]) return;
+                    seen[p] = 1; arr.push(p);
+                };
+                (oldRows || []).forEach(function (p) {
+                    var s = String(p || '').trim();
+                    if (!s || issueCovOrgUnitOf(s) !== u) return;
+                    if (s.indexOf('~') >= 0) pushTo(detailed, s); else pushTo(simple, s);
+                });
+                if (detailed.length) return detailed;
+                var fromLedger = [];
+                var baseYear = (year || new Date().getFullYear()) - 1;
+                dataCache.forEach(function (d) {
+                    if (issueRowYear(d) !== baseYear) return;
+                    issueCovOrgCanonPaths(d.unit).forEach(function (p) {
+                        if (issueCovOrgUnitOf(p) === u && fromLedger.indexOf(p) < 0) fromLedger.push(p);
+                    });
+                });
+                if (fromLedger.length) return fromLedger;
+                return simple.length ? simple : [u];
+            }
+            function issueCovOrgMergeByUnit(oldRows, newRows, year) {
+                var oldList = (oldRows || []).slice();
+                var incoming = [];
+                (newRows || []).forEach(function (p) {
+                    var s = String(p || '').trim();
+                    if (!s) return;
+                    if (s.indexOf('~') < 0) {
+                        issueCovOrgExpandUnit(s, year, oldList).forEach(function (x) { incoming.push(x); });
+                    } else {
+                        incoming.push(s);
+                    }
+                });
+                var listNew = [], seenNew = {};
+                incoming.forEach(function (p) {
+                    if (!p || seenNew[p]) return;
+                    seenNew[p] = 1; listNew.push(p);
+                });
+                if (!listNew.length) return { rows: oldList, added: 0, replaced: 0, kept: oldList.length, units: [] };
+                var unitSet = {}, newByUnit = {}, unitOrder = [];
+                listNew.forEach(function (p) {
+                    var u = issueCovOrgUnitOf(p);
+                    if (!newByUnit[u]) { newByUnit[u] = []; unitOrder.push(u); }
+                    newByUnit[u].push(p);
+                    unitSet[u] = 1;
+                });
+                var oldUnitCount = {}, kept = 0;
+                oldList.forEach(function (p) {
+                    var u = issueCovOrgUnitOf(p);
+                    oldUnitCount[u] = (oldUnitCount[u] || 0) + 1;
+                    if (!unitSet[u]) kept++;
+                });
+                var out = [], emitted = {};
+                oldList.forEach(function (p) {
+                    var u = issueCovOrgUnitOf(p);
+                    if (!unitSet[u]) { out.push(p); return; }
+                    if (emitted[u]) return;
+                    emitted[u] = 1;
+                    newByUnit[u].forEach(function (x) { out.push(x); });
+                });
+                unitOrder.forEach(function (u) {
+                    if (emitted[u]) return;
+                    emitted[u] = 1;
+                    newByUnit[u].forEach(function (x) { out.push(x); });
+                });
+                var finalList = [], seenOut = {};
+                out.forEach(function (p) {
+                    if (!p || seenOut[p]) return;
+                    seenOut[p] = 1; finalList.push(p);
+                });
+                var replaced = 0;
+                unitOrder.forEach(function (u) { replaced += oldUnitCount[u] || 0; });
+                return { rows: finalList, added: listNew.length, replaced: replaced, kept: kept, units: unitOrder };
+            }
+            function issueCovOrgMergeNote(prefix, merged) {
+                var us = merged.units || [];
+                var uname = us.length > 3 ? (us.slice(0, 3).join('、') + ' 等 ' + us.length + ' 个单位') : us.join('、');
+                return prefix + '解析 ' + merged.added + ' 条机构：覆盖 ' + us.length + ' 个一级单位（' + escapeHtml(uname) + '），替换原 ' + merged.replaced + ' 条、保留其它单位 ' + merged.kept + ' 条（尚未保存）；请检查后点「保存并重算」。';
+            }
             function issueCovOrgMgrKeywords() {
                 return String(_covOrgMgrFilter || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
             }
@@ -1336,11 +1512,12 @@
                     + '<div style="font-size:0.72rem;color:#64748b;margin-bottom:6px;line-height:1.7">支持三种写法（任选其一）：<br>'
                     + '① 与「一键导出」相同的表格：表头含 <b>一级单位 / 科室·车间 / 班组</b>（可直接复制整块粘贴，含表头）；<br>'
                     + '② 无表头 3 列：单位、科室/车间、班组（Tab 或逗号分隔）；<br>'
-                    + '③ 每行一条机构路径：<code>单位~科室~班组</code>（第 3 段可逗号并列多个班组）。</div>'
+                    + '③ 每行一条机构路径：<code>单位~科室~班组</code>（第 3 段可逗号并列多个班组）。<br>'
+                    + '<span style="color:#059669">导入按一级单位追加覆盖：只替换本次涉及的一级单位（路径首段），其它一级单位的机构保留；只写一级单位名时，覆盖该单位下全部机构。</span></div>'
                     + '<textarea id="issueCovOrgPaste" rows="7" placeholder="一级单位&#9;科室 / 车间&#9;班组&#10;兰州电务段&#9;河口南信号车间&#9;河口南信号工区" style="width:100%;padding:8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.75rem;line-height:1.6;font-family:Consolas,monospace"></textarea>'
                     + '<div style="text-align:right;margin-top:6px"><button class="btn btn-primary" style="padding:4px 12px;font-size:0.76rem" onclick="issueCovOrgMgrParsePaste()">解析到列表</button></div>'
                     + '</div>'
-                    + '<div style="font-size:0.72rem;color:#94a3b8;margin-bottom:6px;line-height:1.6">每行一条：<code>一级单位~科室/车间~班组</code>（可直接改名、增行、删行；「＋ 新增一条」会插在当前选中行下方；也可从表格复制 Tab 分列粘贴）。右侧显示该机构本年度检查条数与覆盖状态；保存后检查覆盖统计按此清单作为应覆盖基准（当年新出现的机构仍标「新增」）。</div>'
+                    + '<div style="font-size:0.72rem;color:#94a3b8;margin-bottom:6px;line-height:1.6">每行一条：<code>一级单位~科室/车间~班组</code>（可直接改名、增行、删行；「＋ 新增一条」会插在当前选中行下方；也可从表格复制 Tab 分列粘贴）。导入文件 / 粘贴按一级单位追加覆盖（只替换涉及的一级单位，其它单位保留）。右侧显示该机构本年度检查条数与覆盖状态；保存后检查覆盖统计按此清单作为应覆盖基准（当年新出现的机构仍标「新增」）。</div>'
                     + '<div id="issueCovOrgMgrList" onscroll="issueCovOrgMgrOnScroll()" style="height:360px;max-height:60vh;overflow:auto;border:1px solid #e2e8f0;border-radius:8px;background:#fff"></div>'
                     + '</div>'
                     + '<div class="modal-footer"><button class="btn btn-secondary" onclick="closeModal(\'issue-covOrgManageModal\')">取消</button>'
@@ -1489,7 +1666,8 @@
                     alert('没有解析到有效机构。\n支持与「一键导出」相同的表格（表头含 一级单位 / 科室·车间 / 班组），也支持每行一条「单位~科室~班组」。');
                     return;
                 }
-                _covOrgMgrRows = list;
+                var merged = issueCovOrgMergeByUnit(_covOrgMgrRows, list, _covState.year || new Date().getFullYear());
+                _covOrgMgrRows = merged.rows;
                 _covOrgMgrFilter = '';
                 _covOrgMgrActiveIdx = -1;
                 issueCovOrgMgrCancelFilterTimer();
@@ -1498,9 +1676,9 @@
                 var p = document.getElementById('issueCovOrgPastePanel');
                 if (p) p.style.display = 'none';
                 var note = document.getElementById('issueCovOrgMgrNote');
-                if (note) note.innerHTML = '已从粘贴内容解析 ' + list.length + ' 条机构到列表（尚未保存）；请检查后点「保存并重算」。';
+                if (note) note.innerHTML = issueCovOrgMergeNote('已从粘贴内容', merged);
                 issueCovOrgMgrRenderList();
-                if (window.showToast) window.showToast('已解析 ' + list.length + ' 条机构到列表，请检查后点「保存并重算」', false, 3500);
+                if (window.showToast) window.showToast('已按一级单位合并：新增/更新 ' + merged.added + ' 条、替换原 ' + merged.replaced + ' 条、保留其它单位 ' + merged.kept + ' 条；请检查后点「保存并重算」', false, 4000);
             };
             window.issueCovOrgMgrPick = function () {
                 var f = document.getElementById('issueCovOrgFile');
@@ -1534,16 +1712,17 @@
                         alert('没有从文件中解析到有效机构。\n支持与「一键导出」相同的表格（表头含 一级单位 / 科室·车间 / 班组），也支持每行一条「单位~科室~班组」。');
                         return;
                     }
-                    _covOrgMgrRows = list;
+                    var merged = issueCovOrgMergeByUnit(_covOrgMgrRows, list, _covState.year || new Date().getFullYear());
+                    _covOrgMgrRows = merged.rows;
                     _covOrgMgrFilter = '';
                     _covOrgMgrActiveIdx = -1;
                     issueCovOrgMgrCancelFilterTimer();
                     var s = document.getElementById('issueCovOrgMgrSearch');
                     if (s) s.value = '';
                     var note = document.getElementById('issueCovOrgMgrNote');
-                    if (note) note.innerHTML = '已从「' + escapeHtml(name) + '」解析 ' + list.length + ' 条机构到列表（尚未保存）；请检查后点「保存并重算」。';
+                    if (note) note.innerHTML = issueCovOrgMergeNote('已从「' + escapeHtml(name) + '」', merged);
                     issueCovOrgMgrRenderList();
-                    if (window.showToast) window.showToast('已解析 ' + list.length + ' 条机构到列表，请检查后点「保存并重算」', false, 3500);
+                    if (window.showToast) window.showToast('已按一级单位合并：新增/更新 ' + merged.added + ' 条、替换原 ' + merged.replaced + ' 条、保留其它单位 ' + merged.kept + ' 条；请检查后点「保存并重算」', false, 4000);
                 } catch (e) {
                     input.value = '';
                     alert('导入机构清单失败：' + (e && e.message ? e.message : e));
@@ -1840,9 +2019,17 @@
             window.issueRenderStatsMain = function (dim) {
                 var box = document.getElementById('issue-breakdownContent');
                 if (!box) return;
-                var data = dataCache;
-                if (!data.length) {
+                if (dim === 'trade' || dim === 'unit') _statDim = dim;
+                if (!dataCache.length) {
                     box.innerHTML = '<div style="padding:28px;text-align:center;color:#94a3b8;font-size:0.8rem;background:#fff;border:1px solid #e2e8f0;border-radius:12px">暂无检查信息数据，导入后这里会显示统计结果</div>';
+                    return;
+                }
+                // 【2026-12-16】统计时间段筛选：对指标卡 / 性质分布 / 类别排行 / 分组统计 / 时间范围统一生效
+                var data = issueStatFilteredRows();
+                if (!data.length) {
+                    box.innerHTML = issueStatRangeHtml()
+                        + '<div style="padding:28px;text-align:center;color:#94a3b8;font-size:0.8rem;background:#fff;border:1px solid #e2e8f0;border-radius:12px">所选时间段内暂无检查记录</div>';
+                    issueSetActiveRangeBtn(issueStatActiveRangeKey());
                     return;
                 }
                 var nats = {}; data.forEach(function(d) { var v = getXingzhi(d) || '空白'; nats[v] = (nats[v]||0)+1; });
@@ -1876,7 +2063,9 @@
                       + '</div>';
                 html += '<div id="issue-grpContent"></div>';   // 二级图表容器（避免覆盖一级视图）
                 html += '</div>';
-                box.innerHTML = html;
+                // 【2026-12-16】时间段选择条置于统计视图顶部；过滤已在上方 data 生效
+                box.innerHTML = issueStatRangeHtml() + html;
+                issueSetActiveRangeBtn(issueStatActiveRangeKey());
                 issueRenderBreakdown(dim || 'trade');
                 setTimeout(function(){ box.querySelectorAll('.stats-bar-fill').forEach(function(b,i){ if (b.closest('#issue-grpContent')) return; var w=b.getAttribute('data-w');if(w)setTimeout(function(){b.style.width=w},i*30);}); }, 80);
             };

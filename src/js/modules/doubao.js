@@ -5048,7 +5048,7 @@ function dsWebChip(m) {
 
             // ============ 媒体/链接渲染（图片 · 视频 · 音频 · 外链） ============
             // AI 回复中的 URL：图片/音视频直链自动渲染为可查看/可播放卡片；
-            // 视频站点（B站/YouTube/腾讯）给内嵌播放按钮；其余渲染为可点击外链卡片。
+            // 视频站点（B站/腾讯）给内嵌播放按钮；YouTube 及普通网页渲染为可点击外链卡片。
             // 安全：所有 URL 经 dsSafeUrl 白名单校验（仅 http/https/blob/data:媒体），属性再经 dsEsc。
             var _dsStreaming = false; // 流式输出中→媒体降级为占位卡片，避免逐帧重建反复加载
 
@@ -5105,15 +5105,12 @@ function dsWebChip(m) {
                 return m ? m[1] : String(u || '');
             }
             // 视频站点 → 可内嵌 iframe（null 表示不支持内嵌，降级为外链卡片）
+            // 【白名单收紧】YouTube 已移出内嵌白名单（不再输出 youtube-nocookie.com iframe），降级为外链卡片。
             function dsSiteEmbed(u) {
                 var s = String(u || '');
                 var bv = s.match(/\/(BV[0-9A-Za-z]{10})/) || s.match(/(BV[0-9A-Za-z]{10})/);
                 if (bv && /bilibili\.com|b23\.tv/i.test(s)) {
                     return { name: '哔哩哔哩', src: 'https://player.bilibili.com/player.html?bvid=' + bv[1] + '&autoplay=0&high_quality=1' };
-                }
-                var yt = s.match(/(?:v=|youtu\.be\/|embed\/|shorts\/)([A-Za-z0-9_-]{6,})/);
-                if (yt && /youtube\.com|youtu\.be/i.test(s)) {
-                    return { name: 'YouTube', src: 'https://www.youtube-nocookie.com/embed/' + yt[1] };
                 }
                 var qq = s.match(/v\.qq\.com\/x\/(?:cover|page)\/([^/]+)\/([a-zA-Z0-9]{10,})\.html/);
                 if (qq) return { name: '腾讯视频', src: 'https://v.qq.com/txp/iframe/player.html?vid=' + qq[2] };
@@ -5437,7 +5434,7 @@ function dsWebChip(m) {
             // 需求原话：「点开一个另一个就得关闭，不然同时播放多个音视频，太乱」。即同一时刻
             // 全局只允许一路音视频在播，对齐微信/豆包的做法。分三类声音源处理：
             //  ① 原生 <video>/<audio>：直接 pause()，可靠无副作用（暂停只触发 pause 事件，不会回环触发本逻辑）；
-            //  ② 站点内嵌播放器（B站/YouTube/腾讯视频）：跨域 iframe 没有对外的暂停接口，
+            //  ② 站点内嵌播放器（B站/腾讯视频）：跨域 iframe 没有对外的暂停接口，
             //     唯一可行的止声手段是把 iframe 整个摘掉（销毁浏览上下文即立刻停止声音），
             //     同时还原成「▶ 继续内嵌播放」按钮 —— 入口不丢，想看再点一下即可；
             //  ③ 语音朗读（speechSynthesis）：属于另一路声音，一并停掉，避免"朗读还在念、视频又响了"。
@@ -5619,7 +5616,7 @@ function dsWebChip(m) {
                     // 2) 裸 URL 自动变成可点击链接（新标签打开）
                     s = dsAutoLink(s);
                     // 3) 还原 markdown 图片/链接 —— 复用块级媒体渲染：
-                    //    视频站点(B站/YouTube/腾讯) → 内嵌播放器；图片/音视频直链 → 内嵌播放器；普通网页 → 外链卡片
+                    //    视频站点(B站/腾讯) → 内嵌播放器；图片/音视频直链 → 内嵌播放器；普通网页/YouTube → 外链卡片
                     //    覆盖表格/列表/段落里的链接（之前只对"独立成行"生效，导致表格单元格内链接仍是普通 <a>）
                     s = s.replace(/@@DSLINK@@(\d+)@@/g, function (m, i) {
                         const l = links[+i];

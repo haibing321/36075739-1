@@ -30,7 +30,9 @@
     // ── 可调参数（集中放这里，便于以后扩模型 / 调阈值，不必翻业务代码）
     var CFG = {
         batchItems: 40,        // 单批最多送多少条风险
-        batchIssues: 25,       // 单批最多送多少条检查记录
+        batchIssues: 25,       // 单批最多送多少条检查记录（风险很多时的基准）
+        batchPairBudget: 1000, // 单批「风险×记录」配对数预算（= 40×25）；风险很少时据此放大记录批
+        maxBatchIssues: 120,   // 风险很少时单批记录上限（如单条风险×120 条记录，避免为 1 条风险拆成几十次请求）
         itemFocusChars: 80,    // 风险「检查重点内容」截断长度
         issueChars: 170,       // 检查记录「问题内容」截断长度
         strong: 0.5,           // ≥ 50%：自动关联并计入统计（2026-12-15 用户口径，边界含 50%）
@@ -39,13 +41,16 @@
         maxRetry: 2,           // 总尝试次数（含首次）：仅 5xx/网络重试
         retryDelayMs: 800,
         maxTokens: 1600,
+        maxTokensCap: 4000,    // 单批记录数放大时输出上限同步放宽，避免 JSON 被截断后整批白跑
         cacheTtlMs: 30 * 60000,
-        cacheMax: 20,
+        cacheMax: 20,          // 匹配结果缓存条数（每条可能含多对，体积较大）
+        cacheMaxKw: 300,       // 提词结果缓存条数（每条很小；原 20 条会被批量提词瞬间挤爆）
+        kwBatch: 10,           // AI 提词每批送多少条风险（共享系统提示，减少调用次数）
         tradePenalty: 0.6      // 专业明显不符时的置信度折减
     };
 
     var CACHE_KEY = 'risk_ai_match_cache_v1';
-    var AUTO_KEY = 'risk_ai_auto_v1';      // '0' = 关闭「打开录入窗时自动跑 AI」
+    var AUTO_KEY = 'risk_ai_auto_v1';      // '1' = 开启「打开录入窗时自动跑 AI」；默认关闭（省调用）
     var _pending = false;                  // 全局并发闸：同一时刻只允许 1 个 AI 匹配
     var _mem = {};                         // 进程内缓存（比 localStorage 快，且不写盘）
 
@@ -64,7 +69,9 @@
         return typeof window.dsCallOnce === 'function' && hasKey() && isOnline();
     }
     function autoEnabled() {
-        try { return localStorage.getItem(AUTO_KEY) !== '0'; } catch (e) { return true; }
+        // 【2026-12-16 用户口径】默认关闭自动触发（打开录入窗不自动调 AI）；
+        //   仅在用户于「月度风险覆盖」工具栏显式勾选「自动 AI 匹配」后置为 '1' 才自动跑。
+        try { return localStorage.getItem(AUTO_KEY) === '1'; } catch (e) { return false; }
     }
     function hash(s) {
         var h = 5381, str = String(s || '');
@@ -131,12 +138,27 @@
         return null;
     }
     function cacheSet(sig, v) {
-        var rec = { t: Date.now(), v: v };
-        _mem[sig] = rec;
+        cacheSetMany([{ sig: sig, v: v }]);
+    }
+    /* 批量写缓存（提词批量结果一次落盘）：按命名空间分别裁剪，
+       kw# 提词条目很小可保留数百条，匹配条目可能很大仍限 cacheMax 条 */
+    function cacheSetMany(entries) {
+        if (!entries || !entries.length) return;
+        var now = Date.now();
         var all = cacheLoad();
-        all[sig] = rec;
-        var keys = Object.keys(all).sort(function (a, b) { return (all[b].t || 0) - (all[a].t || 0); });
-        keys.slice(CFG.cacheMax).forEach(function (k) { delete all[k]; });
+        entries.forEach(function (e) {
+            if (!e || !e.sig) return;
+            var rec = { t: now, v: e.v };
+            _mem[e.sig] = rec;
+            all[e.sig] = rec;
+        });
+        var prune = function (isKw, limit) {
+            var keys = Object.keys(all).filter(function (k) { return (k.indexOf('kw#') === 0) === isKw; })
+                .sort(function (a, b) { return (all[b].t || 0) - (all[a].t || 0); });
+            keys.slice(limit).forEach(function (k) { delete all[k]; });
+        };
+        prune(true, CFG.cacheMaxKw || 300);
+        prune(false, CFG.cacheMax || 20);
         cacheSave(all);
     }
 
@@ -177,16 +199,17 @@
 
     // ────────────────────────────────────────────────── 调用（含重试与错误归一）
     // 错误归一：no-key / offline / timeout / aborted / http-xxx / parse / empty / net
-    async function callModel(sys, user) {
+    async function callModel(sys, user, opts) {
         if (!available()) return { ok: false, error: hasKey() ? 'offline' : 'no-key' };
+        opts = opts || {};
         var lastErr = 'net';
         for (var attempt = 1; attempt <= CFG.maxRetry; attempt++) {
             var r;
             try {
                 r = await window.dsCallOnce(sys, user, {
                     temperature: 0,
-                    maxTokens: CFG.maxTokens,
-                    timeoutMs: CFG.timeoutMs
+                    maxTokens: opts.maxTokens || CFG.maxTokens,
+                    timeoutMs: opts.timeoutMs || CFG.timeoutMs
                 });
             } catch (e) {
                 lastErr = 'net';
@@ -231,11 +254,20 @@
         return { ok: true, pairs: out };
     }
 
-    // 分批：记录多时按记录切批；风险多时按「与批内记录专业有交集 + 等级靠前」裁到上限
+    /* 分批：记录多时按记录切批；风险多时按「与批内记录专业有交集 + 等级靠前」裁到上限。
+       【2026-12-16 能效】原固定每批 25 条记录 ⇒ 单条风险匹配 250 条记录也要发 10 次请求、
+       3000 条要 120 次，风险条目与系统提示被重复发送几十遍。现在风险数少时按配对预算
+       （batchPairBudget）放大每批记录数（上限 maxBatchIssues）：单条风险 250 条记录 10→3 次；
+       风险数 ≥ batchItems 时仍按 25 条/批，行为与原来完全一致。 */
     function splitBatches(items, issues) {
         var batches = [];
-        for (var s = 0; s < issues.length; s += CFG.batchIssues) {
-            var iss = issues.slice(s, s + CFG.batchIssues);
+        var issueStep = CFG.batchIssues;
+        if (items.length > 0 && items.length <= CFG.batchItems) {
+            var budgetStep = Math.floor((CFG.batchPairBudget || 1000) / Math.max(1, items.length));
+            issueStep = Math.max(CFG.batchIssues, Math.min(CFG.maxBatchIssues || 120, budgetStep));
+        }
+        for (var s = 0; s < issues.length; s += issueStep) {
+            var iss = issues.slice(s, s + issueStep);
             var its = items;
             if (its.length > CFG.batchItems) {
                 var withTrade = [], rest = [];
@@ -286,14 +318,11 @@
         ].join('\n');
     }
     // 本地校验（防幻觉）：词必须真的出现在原文里；去重、限长、最多 8 个
-    function parseKws(text, it) {
-        var j = window.dsParseJsonLoose ? window.dsParseJsonLoose(text) : null;
-        if (!j) return { ok: false, error: 'parse', kws: [] };
-        var arr = Array.isArray(j) ? j : (j.kws || j.keywords || j.words || []);
-        if (!Array.isArray(arr)) return { ok: false, error: 'parse', kws: [] };
+    function validateKws(rawArr, it) {
+        if (!Array.isArray(rawArr)) return { ok: false, error: 'parse', kws: [] };
         var name = String(it.name || ''), focus = String(it.focus || '');
         var out = [], seen = {};
-        arr.forEach(function (w) {
+        rawArr.forEach(function (w) {
             var v = String(w == null ? '' : w).replace(/\s+/g, '').trim();
             if (v.length < 2 || v.length > 10 || seen[v]) return;
             if (name.indexOf(v) < 0 && focus.indexOf(v) < 0) return;   // 原文里没有 ⇒ 当作幻觉丢弃
@@ -301,6 +330,65 @@
         });
         if (!out.length) return { ok: false, error: 'empty', kws: [] };
         return { ok: true, kws: out.slice(0, 8) };
+    }
+    function kwFromOf(it, kws) {
+        var nameHit = 0;
+        kws.forEach(function (w) { if (String(it.name || '').indexOf(w) >= 0) nameHit++; });
+        return nameHit === kws.length ? 'name' : (nameHit ? 'mixed' : 'focus');
+    }
+    function kwSigOf(item) {
+        return 'kw#' + hash(String(item && item.name || '') + '|' + String(item && item.focus || ''));
+    }
+    function parseKws(text, it) {
+        var j = window.dsParseJsonLoose ? window.dsParseJsonLoose(text) : null;
+        if (!j) return { ok: false, error: 'parse', kws: [] };
+        var arr = Array.isArray(j) ? j : (j.kws || j.keywords || j.words || []);
+        return validateKws(arr, it);
+    }
+    /* 【2026-12-16 能效】批量提词：一次请求带多条风险，共享系统提示与输出外壳。
+       原来「AI 批量提词」每条风险单独请求一次（200 条 = 200 次调用、系统提示重复 200 遍）；
+       现在按 kwBatch 条/批，调用次数与提示词开销成倍下降，逐条校验口径（至少 3 个、
+       名称优先不够从检查内容补、必须原样出现在原文）与单条完全一致。 */
+    function kwBatchSysPrompt() {
+        return [
+            '你是铁路安监专业术语助手。任务：为每条「风险」分别提取检索检查记录用的关键词。',
+            '',
+            '要求（对每一条分别判断）：',
+            '1) 关键词是铁路专业名词或设备/作业名称（如“接触网”“绝缘子”“防溜”“道岔”“钢轨”），不要动词短语，不要泛词（安全、管理、检查、问题、作业、情况）；',
+            '2) 每条至少 3 个，最多 8 个，按重要性排序；',
+            '3) 优先从该条的「风险名称」提；名称里提不够 3 个，再从该条的「检查重点内容」补足；',
+            '4) 每个词必须**原样出现在该条的名称或检查重点内容里**，不许自己造词、不许改写；',
+            '5) 严格只输出 JSON，不要解释、不要 Markdown 代码块。',
+            '',
+            '输出格式：{"items":[{"i":风险序号,"kws":["词1","词2","词3"],"from":"name|focus|mixed"}]}'
+        ].join('\n');
+    }
+    function kwBatchUserPrompt(items) {
+        var L = ['【风险条目】编号从 0 开始：'];
+        items.forEach(function (it, i) {
+            L.push(i + '｜名称:' + (it.name || '-') + '｜类别:' + (it.category || '-') + '｜专业:' + (it.trade || '-')
+                + '｜检查重点:' + clip(it.focus, CFG.itemFocusChars));
+        });
+        L.push('');
+        L.push('请逐条输出 JSON（每条都要有对应 i 的 kws）。');
+        return L.join('\n');
+    }
+    function parseKwsBatch(text, items) {
+        var j = window.dsParseJsonLoose ? window.dsParseJsonLoose(text) : null;
+        if (!j) return null;
+        var arr = Array.isArray(j) ? j : (j.items || j.result || j.kws || []);
+        if (!Array.isArray(arr)) return null;
+        var byIdx = {};
+        arr.forEach(function (p) {
+            if (!p || typeof p !== 'object') return;
+            var i = parseInt(p.i != null ? p.i : p.index, 10);
+            if (!(i >= 0 && i < items.length)) return;
+            var raw = p.kws || p.keywords || p.words || [];
+            var v = validateKws(raw, items[i]);
+            if (v.ok) byIdx[i] = { ok: true, kws: v.kws, from: kwFromOf(items[i], v.kws) };
+            else byIdx[i] = { ok: false, error: v.error, kws: [] };
+        });
+        return byIdx;
     }
 
     /* ───────────────────────────────────────────── AI 复核（手动触发）
@@ -366,7 +454,7 @@
         /** AI 提关键词（单条）。返回 { ok, kws, from, error }；调用方负责落库到 risk_items */
         keywordsForItem: async function (item) {
             if (!item) return { ok: false, error: 'empty-input', kws: [] };
-            var sig = 'kw#' + hash(String(item.name || '') + '|' + String(item.focus || ''));
+            var sig = kwSigOf(item);
             var hit = cacheGet(sig);
             if (hit) return { ok: true, kws: hit.kws, from: hit.from, cached: true };
             if (!available()) return { ok: false, error: hasKey() ? 'offline' : 'no-key', kws: [] };
@@ -377,11 +465,87 @@
                 if (!r.ok) return { ok: false, error: r.error, kws: [] };
                 var pr = parseKws(r.text, item);
                 if (!pr.ok) return { ok: false, error: pr.error, kws: [] };
-                var nameHit = 0;
-                pr.kws.forEach(function (w) { if (String(item.name || '').indexOf(w) >= 0) nameHit++; });
-                var from = nameHit === pr.kws.length ? 'name' : (nameHit ? 'mixed' : 'focus');
+                var from = kwFromOf(item, pr.kws);
                 cacheSet(sig, { kws: pr.kws, from: from });
                 return { ok: true, kws: pr.kws, from: from };
+            } finally { _pending = false; }
+        },
+
+        /** AI 批量提关键词：按 CFG.kwBatch 条/批请求，逐条本地校验；已缓存的不再请求。
+            返回 { ok, list:[{ok,kws,from,error,cached}], stats:{calls,batches,cached,items} } */
+        keywordsForItems: async function (items) {
+            items = items || [];
+            var out = new Array(items.length), uncached = [], cacheEntries = [];
+            // 一次读出整份缓存再逐条比对（原来每条都 cacheLoad 一次 = 200 次 JSON.parse localStorage）
+            var allCache = cacheLoad(), nowT = Date.now();
+            var lookup = function (sig) {
+                var m = _mem[sig];
+                if (m && (nowT - m.t) < CFG.cacheTtlMs) return m.v;
+                var e = allCache[sig];
+                if (e && (nowT - e.t) < CFG.cacheTtlMs) { _mem[sig] = e; return e.v; }
+                return null;
+            };
+            for (var i = 0; i < items.length; i++) {
+                var it0 = items[i];
+                if (!it0) { out[i] = { ok: false, error: 'empty-input', kws: [] }; continue; }
+                var sig0 = kwSigOf(it0);
+                var hit0 = lookup(sig0);
+                if (hit0) { out[i] = { ok: true, kws: hit0.kws, from: hit0.from, cached: true }; continue; }
+                uncached.push({ i: i, it: it0, sig: sig0 });
+            }
+            var stats = { calls: 0, batches: 0, cached: items.length - uncached.length, items: items.length };
+            if (!uncached.length) return { ok: true, list: out, stats: stats };
+            if (!available()) {
+                var ee = hasKey() ? 'offline' : 'no-key';
+                uncached.forEach(function (x) { out[x.i] = { ok: false, error: ee, kws: [] }; });
+                return { ok: true, list: out, stats: stats };
+            }
+            if (_pending) {
+                uncached.forEach(function (x) { out[x.i] = { ok: false, error: 'busy', kws: [] }; });
+                return { ok: true, list: out, stats: stats };
+            }
+            _pending = true;
+            try {
+                var BS = Math.max(1, CFG.kwBatch || 10);
+                for (var s = 0; s < uncached.length; s += BS) {
+                    var chunk = uncached.slice(s, s + BS);
+                    stats.batches++;
+                    var its = chunk.map(function (x) { return x.it; });
+                    var r;
+                    try {
+                        r = await callModel(kwBatchSysPrompt(), kwBatchUserPrompt(its), {
+                            maxTokens: Math.min(CFG.maxTokensCap || 4000, Math.max(CFG.maxTokens, 200 + its.length * 120))
+                        });
+                    } catch (e) { r = { ok: false, error: 'net' }; }
+                    stats.calls++;
+                    if (!r.ok) {
+                        chunk.forEach(function (x) { out[x.i] = { ok: false, error: r.error, kws: [] }; });
+                        // 环境问题（无 Key / 离线 / 忙）：剩余批次不再空跑
+                        if (r.error === 'no-key' || r.error === 'offline' || r.error === 'busy') {
+                            for (var rest = s + BS; rest < uncached.length; rest++) {
+                                out[uncached[rest].i] = { ok: false, error: r.error, kws: [] };
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    var parsed = parseKwsBatch(r.text, its);
+                    if (!parsed) {
+                        chunk.forEach(function (x) { out[x.i] = { ok: false, error: 'parse', kws: [] }; });
+                        continue;
+                    }
+                    for (var j = 0; j < chunk.length; j++) {
+                        var x = chunk[j], pr = parsed[j];
+                        if (pr && pr.ok) {
+                            out[x.i] = { ok: true, kws: pr.kws, from: pr.from };
+                            cacheEntries.push({ sig: x.sig, v: { kws: pr.kws, from: pr.from } });
+                        } else {
+                            out[x.i] = { ok: false, error: (pr && pr.error) || 'empty', kws: [] };
+                        }
+                    }
+                }
+                if (cacheEntries.length) cacheSetMany(cacheEntries);
+                return { ok: true, list: out, stats: stats };
             } finally { _pending = false; }
         },
 
@@ -438,7 +602,9 @@
                 for (var bi = 0; bi < batches.length; bi++) {
                     var B = batches[bi];
                     stats.batches++;
-                    var r = await callModel(mxSysPrompt(), mxUserPrompt(B.items, B.issues));
+                    var pairCap = B.items.length * B.issues.length;
+                    var tok = Math.min(CFG.maxTokensCap || 4000, Math.max(CFG.maxTokens, Math.round(pairCap * 28)));
+                    var r = await callModel(mxSysPrompt(), mxUserPrompt(B.items, B.issues), { maxTokens: tok });
                     if (!r.ok) { failBatches++; if (!firstErr) firstErr = r.error; continue; }
                     var pr = parsePairs(r.text, B.items, B.issues);
                     if (!pr.ok) { failBatches++; if (!firstErr) firstErr = pr.error; continue; }

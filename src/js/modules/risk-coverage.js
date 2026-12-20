@@ -113,7 +113,7 @@
     // 注意：**不要**用「重绘前未勾选的」去反推人工排除 —— AI 请求发生在弹窗刚打开时，
     //   那时强匹配还没出现（未勾选是"本来没有"而不是"用户取消"），反推会把 AI 刚补上的
     //   强匹配当成人工排除，实测导致 AI 命中却默认不勾。人工排除只认已落库的 excludeKeys。
-    var _st = { month: '', trade: '', level: '', gap: false };
+    var _st = { month: '', trade: '', level: '', gap: false, checkDept: '' };
 
     // ---------------------------------------------------------------- DB 基础
     window.dbManager.register(DB_NAME, DB_VER, function (database) {
@@ -216,6 +216,49 @@
         if (!r) return '';
         if (r.id !== undefined && r.id !== null && r.id !== '') return 'i' + r.id;
         return 'k' + (String(r.content || '') + '|' + String(r.unit || '') + '|' + String(r.datetime || '')).slice(0, 120);
+    }
+    /* 【2026-12-17 用户口径】检查部门（一级~二级，逗号并列二级单位）：
+       解析函数由 issue.js 统一提供（window.issueParseCheckDepts）；这里做同口径兜底，
+       保证即使 issue.js 未加载或旧缓存也能按二级单位筛选。
+       一条记录含多个并列二级单位时，按任一二级单位筛选都能命中（各算一件）。 */
+    function parseCheckDepts(raw) {
+        if (typeof window.issueParseCheckDepts === 'function') {
+            try { return window.issueParseCheckDepts(raw) || []; } catch (e) { }
+        }
+        var s = String(raw == null ? '' : raw).replace(/\u3000/g, ' ').trim();
+        if (!s) return [];
+        var segs = s.split(/[,，;；、]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+        var out = [], seen = {}, lastUnit = '';
+        segs.forEach(function (seg) {
+            var parts = seg.split(/[~～>＞]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+            var unit = '', dept = '';
+            if (parts.length >= 2) { unit = parts[0]; dept = parts[1]; lastUnit = unit; }
+            else if (parts.length === 1) { if (lastUnit) { unit = lastUnit; dept = parts[0]; } else { unit = ''; dept = parts[0]; } }
+            if (!dept) return;
+            var key = unit + '~' + dept;
+            if (seen[key]) return;
+            seen[key] = 1;
+            out.push({ unit: unit, dept: dept, full: unit ? (unit + '~' + dept) : dept });
+        });
+        return out;
+    }
+    function checkDeptPass(r, dept) {
+        var want = String(dept || '').trim();
+        if (!want) return true;
+        if (!r) return false;
+        var a = parseCheckDepts(r.checkDept);
+        for (var i = 0; i < a.length; i++) { if (a[i].dept === want) return true; }
+        return false;
+    }
+    function checkDeptList() {
+        var seen = {}, out = [];
+        (_issueCache || []).forEach(function (r) {
+            parseCheckDepts(r && r.checkDept).forEach(function (p) {
+                if (p.dept && !seen[p.dept]) { seen[p.dept] = 1; out.push(p.dept); }
+            });
+        });
+        out.sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+        return out;
     }
     /* 台帐 key → 记录 的索引（性能关键）：
        原 issueOfKey 每次线性扫全台帐并重复拼 key —— 汇总时每条风险要查若干次，
@@ -402,19 +445,20 @@
     /* 本地匹配结果缓存：同一条风险同一月份、同一份台帐数组下，aggOf/critOf/录入窗/重绘
        会反复调用 matchIssues（每次扫整个专业桶）；按风险对象缓存，台帐换数组或改词自然失效。 */
     var _matchCache = new WeakMap();
-    function matchIssues(risk, month) {
+    function matchIssues(risk, month, ignoreDept) {
         if (!risk || !month) return { strong: [], weak: [] };
+        var deptKey = ignoreDept ? '' : (_st.checkDept || '');
         var kws = critKeywords(risk).kws;
         var kwKey = kws.join('\u0002');
         var cached = _matchCache.get(risk);
-        if (cached && cached.month === month && cached.issueRef === _issueCache && cached.trade === risk.trade && cached.kwKey === kwKey) {
+        if (cached && cached.month === month && cached.issueRef === _issueCache && cached.trade === risk.trade && cached.kwKey === kwKey && cached.deptKey === deptKey) {
             return cached.res;
         }
         var strong = [], weak = [];
         // 单专业才走专业分桶（避免多专业要并多个桶）；多专业用全量桶 + 「任一命中」判定
         var tList = tradesOf(risk);
         var tKey = tList.length === 1 ? tList[0] : '';
-        var bucketMap = poolByTradeOf(month);
+        var bucketMap = poolByTradeOf(month, ignoreDept);
         var pool = (tKey && bucketMap[tKey]) ? bucketMap[tKey] : bucketMap.__all;
         pool.forEach(function (r) {
             var tx = txtOf(r);
@@ -435,7 +479,7 @@
         strong.sort(function (a, b) { return b.score - a.score; });
         weak.sort(function (a, b) { return b.score - a.score; });
         var res = { strong: strong, weak: weak };
-        _matchCache.set(risk, { month: month, issueRef: _issueCache, trade: risk.trade, kwKey: kwKey, res: res });
+        _matchCache.set(risk, { month: month, issueRef: _issueCache, trade: risk.trade, kwKey: kwKey, deptKey: deptKey, res: res });
         return res;
     }
 
@@ -455,11 +499,16 @@
         return _issueCache;
     }
     // 月份池：一条检查记录只算一次 monthOf，避免 N 条风险 × M 条记录反复解析日期
+    //   【2026-12-17】按检查部门（二级单位）筛选时，池子按「月份 + 部门」缓存，互不干扰
     var _pool = {};
-    function poolOf(month) {
-        if (_pool[month]) return _pool[month];
-        _pool[month] = _issueCache.filter(function (r) { return monthOf(r.datetime) === month; });
-        return _pool[month];
+    function poolOf(month, ignoreDept) {
+        var dept = ignoreDept ? '' : (_st.checkDept || '');
+        var key = month + '\u0001' + dept;
+        if (_pool[key]) return _pool[key];
+        _pool[key] = _issueCache.filter(function (r) {
+            return monthOf(r.datetime) === month && (!dept || checkDeptPass(r, dept));
+        });
+        return _pool[key];
     }
     /* 按专业分桶（性能关键）：自动匹配原本对每条风险都要扫全部本月记录 ——
        200 风险 × 3000 记录实测 3.5 秒。台帐里各专业记录互不相干，先按专业归桶，
@@ -472,9 +521,11 @@
         TRADES8.concat(Object.keys(TRADE_ALIAS)).forEach(function (t) { if (!seen[t]) { seen[t] = 1; out.push(t); } });
         return out;
     })();
-    function poolByTradeOf(month) {
-        if (_poolByTrade[month]) return _poolByTrade[month];
-        var all = poolOf(month), buckets = { __all: all };
+    function poolByTradeOf(month, ignoreDept) {
+        var dept = ignoreDept ? '' : (_st.checkDept || '');
+        var key = month + '\u0001' + dept;
+        if (_poolByTrade[key]) return _poolByTrade[key];
+        var all = poolOf(month, ignoreDept), buckets = { __all: all };
         for (var i = 0; i < all.length; i++) {
             var tx = txtOf(all[i]);
             for (var j = 0; j < TRADE_KEYS.length; j++) {
@@ -482,7 +533,7 @@
                 if (tradeHit(t, tx)) (buckets[t] = buckets[t] || []).push(all[i]);
             }
         }
-        _poolByTrade[month] = buckets;
+        _poolByTrade[key] = buckets;
         return buckets;
     }
     async function load(force) {
@@ -527,29 +578,38 @@
     }
 
     // 某风险某月的汇总（应检查 / 已检查 / 问题 / 状态）
-    function aggOf(risk, month) {
+    function aggOf(risk, month, ignoreDept) {
         var list = checksOf(risk.id, month);
+        // 【2026-12-17】检查部门（二级单位）筛选：只计入检查部门含所选二级单位的记录；
+        //   人工录入的应检查/已检查不区分检查部门，筛选时改由匹配到的记录推导（无记录则按未检查）。
+        var deptActive = !ignoreDept && !!_st.checkDept;
         var exp = 0, done = 0, keys = {}, ex = {}, scopes = {}, statuses = {};
         list.forEach(function (c) {
-            exp += num(c.expectQty); done += num(c.doneQty);
-            if (c.scope) scopes[c.scope] = 1;
-            if (c.status) statuses[c.status] = 1;
-            (c.issueKeys || []).forEach(function (k) { keys[k] = 1; });
+            if (!deptActive) {
+                exp += num(c.expectQty); done += num(c.doneQty);
+                if (c.scope) scopes[c.scope] = 1;
+                if (c.status) statuses[c.status] = 1;
+            }
+            (c.issueKeys || []).forEach(function (k) {
+                if (deptActive && !checkDeptPass(issueOfKey(k), _st.checkDept)) return;
+                keys[k] = 1;
+            });
             (c.excludeKeys || []).forEach(function (k) { ex[k] = 1; });   // 录入时被人工取消的自动匹配
         });
         // 自动并入：台帐里与「检查重点内容」强匹配的本月记录（只读引用，不落库、不复制），
         //   人工取消过的（excludeKeys）不再计入 ⇒「自动填入」与「人工修正」两者都成立。
         //   同一条记录可能同时被关键词规则与 AI 判中，这里按 id 去重后再用。
-        var mi = matchIssues(risk, month);
+        var mi = matchIssues(risk, month, ignoreDept);
         var autoRecs = [], seenRec = {};
         mi.strong.forEach(function (o) { autoRecs.push(o.rec); });
         // AI 强匹配（模型语义判定，阈值见 riskAiMatch.CFG.strong）同样自动并入；
         //   仍受同一份 excludeKeys 约束 —— 用户取消过的，AI 再判也不计。
         aiStrongKeys(risk.id, month).forEach(function (k) {
             var r = issueOfKey(k);
-            if (r) autoRecs.push(r);
+            if (r && (!deptActive || checkDeptPass(r, _st.checkDept))) autoRecs.push(r);
         });
         autoRecs = autoRecs.filter(function (r) {
+            if (deptActive && !checkDeptPass(r, _st.checkDept)) return false;
             var k = issueKey(r);
             if (seenRec[k] || ex[k]) return false;
             seenRec[k] = 1; keys[k] = 1;
@@ -581,6 +641,8 @@
             if (scopeN) { scopes = {}; Object.keys(scopeSet).forEach(function (u) { scopes[u] = 1; }); }
             if (batchN) done = batchN;
             exp = Math.max(num(risk.monthlyTarget) || 1, scopeN, done || 1);
+        } else if (deptActive) {
+            exp = num(risk.monthlyTarget) || 1; done = 0;
         } else if (!list.length) {
             exp = num(risk.monthlyTarget) || 1;
         }
@@ -596,7 +658,7 @@
         else if (doing) status = '整改中';
         else status = '已销号';
         return {
-            checks: list, expect: exp, done: done, rate: pct(Math.min(done, exp || done), exp || 1),
+            checks: deptActive ? [] : list, expect: exp, done: done, rate: pct(Math.min(done, exp || done), exp || 1),
             issueKeys: issueKeys, pend: pend, doing: doing, closed: closed,
             scopes: Object.keys(scopes), status: status,
             // 强匹配候选数（**未**经过 excludeKeys 过滤）：critOf 判「漏关联」要用它，
@@ -754,6 +816,12 @@
                 tradesOf(it).forEach(function (t) { if (t) trades[t] = 1; });
                 if (it.level) levels[it.level] = 1;
             });
+            // 检查部门（二级单位）下拉：从台帐记录的「检查部门」解析（逗号并列的二级单位各列一项）
+            var checkDepts = checkDeptList();
+            if (_st.checkDept && checkDepts.indexOf(_st.checkDept) < 0) {
+                checkDepts.push(_st.checkDept);
+                checkDepts.sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+            }
 
             var AI_STRONG_TH = (window.riskAiMatch && window.riskAiMatch.CFG) ? window.riskAiMatch.CFG.strong : 0.5;
             // 【2026-12-16 用户口径】打开录入窗自动跑 AI 默认关闭（省调用）；工具栏勾选后才开启
@@ -807,6 +875,9 @@
                 + '</select>'
                 + '<select onchange="riskCoverageSet(\'level\',this.value)"><option value="">全部等级</option>'
                 + LEVELS.filter(function (l) { return levels[l]; }).map(function (l) { return '<option value="' + esc(l) + '"' + (l === _st.level ? ' selected' : '') + '>' + esc(l) + '</option>'; }).join('')
+                + '</select>'
+                + '<select onchange="riskCoverageSet(\'checkDept\',this.value)" title="按检查部门（二级单位）筛选；一条记录含多个并列二级单位时，对每个二级单位各算一件"><option value="">全部检查部门</option>'
+                + checkDepts.map(function (d) { return '<option value="' + esc(d) + '"' + (d === _st.checkDept ? ' selected' : '') + '>' + esc(d) + '</option>'; }).join('')
                 + '</select>'
                 + '<label style="font-size:0.74rem;color:#475569;display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (_st.gap ? 'checked' : '') + ' onchange="riskCoverageSet(\'gap\',this.checked)">只看未达标</label>'
                 + '<label style="font-size:0.74rem;color:#475569;display:flex;align-items:center;gap:4px" title="默认关闭：打开录入窗不自动调用 AI；勾选后，打开录入窗且没有规则强匹配时自动跑一次 AI 匹配"><input type="checkbox" ' + (autoAiOn ? 'checked' : '') + ' onchange="riskCovSetAutoAi(this.checked)">自动 AI 匹配</label>'
@@ -921,6 +992,7 @@
                 + '<span style="color:#2563eb">「发现问题」的数字可点击，看到的是「检查信息」台帐里的原始记录</span>，与「🏢 覆盖情况」同一份数据，不复制、不另存；本模块只额外维护问题的整改状态（待整改 / 整改中 / 已销号）。'
                 + '「已检查」来自本模块录入的月度检查记录，「发现问题」来自台帐（自动匹配 + 人工勾选），两者可独立：台帐本月已有该风险的检查记录时，即使还没录入次数，这里也会如实显示问题。'
                 + '<span style="color:#64748b">「本地批判」是把被铁路术语库收录的关键词（先从「风险名称」取，不足 3 个时用「检查内容」补齐）与本记录离线比对给出的第二意见，仅供复核参考，不参与覆盖率的任何计数。</span>'
+                + (_st.checkDept ? '<span style="color:#059669">已按检查部门（二级单位）「' + esc(_st.checkDept) + '」筛选：只统计检查部门含该二级单位的记录（逗号并列的二级单位各算一件）。</span>' : '')
                 + '</div>';
             html += '</div>';
             host.innerHTML = html;
@@ -1007,6 +1079,7 @@
                     + '</select></div>'
                     + '<div style="font-size:0.78rem;color:#1e293b;line-height:1.6;white-space:pre-wrap;word-break:break-word">' + esc(r.content || '（无问题描述）') + '</div>'
                     + (r.unit ? '<div style="font-size:0.68rem;color:#94a3b8;margin-top:6px;word-break:break-all">📍 ' + esc(r.unit) + '</div>' : '')
+                    + (r.checkDept ? '<div style="font-size:0.68rem;color:#94a3b8;margin-top:3px;word-break:break-all">🏷 检查部门：' + esc(r.checkDept) + '</div>' : '')
                     + '</div>';
             });
             body += '</div>';
@@ -1036,9 +1109,10 @@
         month = month || _st.month || curMonth();
         var list = checksOf(riskId, month);
         var cur = list[0] || null;
-        var m = matchIssues(it, month);
+        var m = matchIssues(it, month, true);
         // 还没有手工录入时：范围/应检查/已检查按「发现问题」自动关联出来预填（保存后即为正式记录，仍可手工改）
-        var ag0 = aggOf(it, month);
+        // 【2026-12-17】录入窗不受列表页「检查部门」筛选影响（否则保存会丢掉其它部门关联的问题）
+        var ag0 = aggOf(it, month, true);
         // 只要关联了问题（人工勾选或自动匹配）就按关联记录同步这三项，不只是"还没录入"时
         var autoFilled = ag0.issueKeys.length > 0;
 
@@ -1061,7 +1135,7 @@
             + '</div>';
 
         // 本地批判（只读第二意见）：判据与明细表同一套 critOf，纯离线，不参与本窗任何计数
-        var cr = critOf(it, month);
+        var cr = critOf(it, month, ag0);
         body += '<div style="background:' + tint(cr.color, 0.08) + ';border:1px solid ' + tint(cr.color, 0.28) + ';border-radius:10px;padding:8px 10px;margin-bottom:10px;font-size:0.7rem;line-height:1.6;color:#334155">'
             + '<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:' + tint(cr.color, 0.16) + ';color:' + cr.color + ';font-weight:700">本地批判 · ' + esc(cr.label) + '</span> '
             + esc(cr.hint)
@@ -1136,7 +1210,7 @@
                 + '<span style="display:block;font-size:0.75rem;color:#1e293b;line-height:1.55;margin-top:2px">' + esc(String(r.content || '').slice(0, 160)) + '</span>'
                 + (c.reason ? '<span style="display:block;font-size:0.66rem;color:#7c3aed;margin-top:2px">理由：' + esc(c.reason) + '</span>' : '')
                 + vfyHtml
-                + '<span style="display:block;font-size:0.66rem;color:#94a3b8;margin-top:2px">' + esc(r.unit || '') + '</span>'
+                + '<span style="display:block;font-size:0.66rem;color:#94a3b8;margin-top:2px">' + esc(r.unit || '') + (r.checkDept ? ' · 🏷 ' + esc(r.checkDept) : '') + '</span>'
                 + '</span></label>';
         }
 
@@ -1208,7 +1282,7 @@
         //   + **规则一条强匹配都没有**（规则能定的不麻烦模型）+ 尚无落库的 AI 结果 + 不是重绘
         if (!(opts && opts.noAuto)
             && window.riskAiMatch && window.riskAiMatch.available() && window.riskAiMatch.autoEnabled()
-            && !aiRes && !m.strong.length && poolOf(month).length) {
+            && !aiRes && !m.strong.length && poolOf(month, true).length) {
             setTimeout(function () { window.riskCovAiRun(riskId, month, 1); }, 60);
         }
     };
@@ -1235,7 +1309,7 @@
                     + '<input type="checkbox" class="rcPick" value="' + esc(issueKey(r)) + '" style="margin-top:2px">'
                     + '<span style="flex:1;min-width:0"><span style="font-size:0.68rem;color:#94a3b8">' + esc(String(r.datetime || '').slice(0, 16)) + (monthOf(r.datetime) !== month ? ' · ⚠ 非本月' : '') + '</span>'
                     + '<span style="display:block;font-size:0.75rem;color:#1e293b;line-height:1.55;margin-top:2px">' + esc(String(r.content || '').slice(0, 160)) + '</span>'
-                    + '<span style="display:block;font-size:0.66rem;color:#94a3b8;margin-top:2px">' + esc(r.unit || '') + '</span></span></label>';
+                    + '<span style="display:block;font-size:0.66rem;color:#94a3b8;margin-top:2px">' + esc(r.unit || '') + (r.checkDept ? ' · 🏷 ' + esc(r.checkDept) : '') + '</span></span></label>';
             }).join('')
             : '<div style="padding:10px;color:#94a3b8;font-size:0.74rem">没有命中「' + esc(kw) + '」的检查记录</div>';
     };
@@ -1279,7 +1353,7 @@
         obj.expectQty = Math.round(expectRaw); obj.doneQty = Math.round(done);
         // 自动匹配里被取消勾选的 = 人工排除：记进 excludeKeys，下次统计不再自动并入。
         //   规则强匹配与 AI 强匹配合并计算 —— 用户取消 AI 的建议同样要记住。
-        var autoKeys = matchIssues(it, month).strong.map(function (o) { return issueKey(o.rec); });
+        var autoKeys = matchIssues(it, month, true).strong.map(function (o) { return issueKey(o.rec); });
         aiStrongKeys(it.id, month).forEach(function (k) { if (autoKeys.indexOf(k) < 0) autoKeys.push(k); });
         obj.excludeKeys = autoKeys.filter(function (k) { return picks.indexOf(k) < 0; });
         obj.issueKeys = picks;
@@ -1524,7 +1598,7 @@
         var line = document.getElementById('rcAiLine');
         if (line && !silent) line.innerHTML = '<span style="color:#7c3aed">✨ AI 正在分析本月记录…</span>';
         try {
-            var res = await window.riskAiMatch.pairsForItem(it, month, poolOf(month));
+            var res = await window.riskAiMatch.pairsForItem(it, month, poolOf(month, true));
             if (res.mode !== 'ai') {
                 var why = aiErrText(res.error);
                 if (!silent) toast(why + '，已使用关键词规则匹配', true, 4200);
@@ -1558,7 +1632,7 @@
         if (!window.riskAiMatch) { toast('AI 匹配模块未加载，请刷新后重试', true); return; }
         if (!window.riskAiMatch.available()) { toast('未配置 API Key 或当前离线，AI 匹配不可用', true, 4200); return; }
         if (_aiBusy) { toast('已有 AI 任务在进行中，请稍候', true); return; }
-        var pool = poolOf(month);
+        var pool = poolOf(month, true);
         if (!pool.length) { toast(month + ' 台帐里没有检查记录，无需匹配', true); return; }
         var items = _items.filter(function (it) { return it.active !== false; });
         if (!items.length) { toast('风险清单为空，请先导入清单', true); return; }
@@ -1978,7 +2052,7 @@
         var month = _st.month || curMonth();
         var aoa = [];
         aoa.push(['月度风险检查覆盖（' + month + '）']);
-        aoa.push(['统计月份', month, '导出范围', (_st.trade || '全部专业') + ' / ' + (_st.level || '全部等级')]);
+        aoa.push(['统计月份', month, '导出范围', (_st.trade || '全部专业') + ' / ' + (_st.level || '全部等级'), '检查部门（二级）', _st.checkDept || '全部检查部门']);
         aoa.push([]);
         aoa.push(['检查月份', '风险类别', '风险名称', '等级', '专业', '检查人', '检查对象或范围', '应检查数量', '已检查数量', '覆盖率', '发现问题数', '问题状态', '本地批判']);
         var totExp = 0, totDone = 0;

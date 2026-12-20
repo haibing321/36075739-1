@@ -226,6 +226,7 @@ html:not([data-theme="dark"]) { color-scheme: light; }
 [data-theme="dark"] .tag-category { background: #2a2a2a !important; color: var(--text) !important; border-color: var(--border) !important; }
 [data-theme="dark"] .tag-time { background: #262626 !important; color: var(--text-secondary) !important; border-color: var(--border) !important; }
 [data-theme="dark"] .tag-unit { background: #1e3a5f !important; color: #93c5fd !important; border-color: #333333 !important; }
+[data-theme="dark"] .tag-checkdept { background: #123b2c !important; color: #6ee7b7 !important; border-color: #333333 !important; }
 
 [data-theme="dark"] .confidence-badge.high { background: #15321f !important; color: #6ee7b7 !important; border-color: #166534 !important; }
 [data-theme="dark"] .confidence-badge.medium { background: #3a2a0a !important; color: #fbbf24 !important; border-color: #92400e !important; }

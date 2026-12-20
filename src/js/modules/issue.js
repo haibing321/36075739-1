@@ -5,7 +5,7 @@
             let showLowMatch = false, currentResults = [], currentKeywords = [];
             const MATCH_THRESHOLD = 75;
             const searchMode = 'OR';
-            const searchFields = ['性质', 'category', 'content', 'regulation', 'unit'];
+            const searchFields = ['性质', 'category', 'content', 'regulation', 'unit', 'checkDept'];
             // 「已初始化」标记：区分"用户主动清空"与"首次使用"。
             // 检查信息是按条存储的，没有单条记录可挂 initialized 字段，故用 localStorage 标记。
             // 缺了它，用户清空后一刷新，演示数据就会自己回来（表现为"删不掉"）。
@@ -172,6 +172,7 @@
                     if (String(old.content || '') !== String(r.content || '')
                         || String(old.regulation || '') !== String(r.regulation || '')
                         || String(old.unit || '') !== String(r.unit || '')
+                        || String(old.checkDept || '') !== String(r.checkDept || '')
                         || String(old.category || '') !== String(r.category || '')
                         || String(old['性质'] || '') !== String(r['性质'] || '')
                         || String(old.datetime || '') !== String(r.datetime || '')) {
@@ -311,6 +312,7 @@
             //   日期归一化按正则提取年月日（兼容 2026/12/16、2026年12月16日 等写法），避免格式差异漏筛。
             var _statRange = { from: '', to: '' };
             var _statDim = 'trade';
+            var _statDept = '';
             function issueStatPad2(n) { n = String(n); return n.length < 2 ? '0' + n : n; }
             function issueStatDayKey(v) {
                 if (v == null || v === '') return '';
@@ -324,15 +326,74 @@
                 return m[1] + '-' + issueStatPad2(m[2]) + '-' + issueStatPad2(m[3]);
             }
             function issueStatRangeActive() { return !!(_statRange.from || _statRange.to); }
-            function issueStatFilteredRows() {
-                if (!issueStatRangeActive()) return dataCache;
-                return dataCache.filter(function(d) {
-                    var day = issueStatDayKey(d && d.datetime);
-                    if (!day) return false;
-                    if (_statRange.from && day < _statRange.from) return false;
-                    if (_statRange.to && day > _statRange.to) return false;
-                    return true;
+            /* 【2026-12-17 用户口径】检查部门：全部为一级、二级部门，分法与责任部门（unit）一样——
+               `~` 前为一级单位、`~` 后为二级单位；逗号后再写的也是二级单位（沿用前一个一级单位），
+               也兼容每段都写 `一级~二级` 的写法。逗号前后的二级单位是并列关系：
+               一条记录同时属于这些二级单位，按二级单位筛选时都能命中，统计时各算一件。 */
+            function issueParseCheckDepts(raw) {
+                var s = String(raw == null ? '' : raw).replace(/\u3000/g, ' ').trim();
+                if (!s) return [];
+                var segs = s.split(/[,，;；、]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+                var out = [], seen = {}, lastUnit = '';
+                segs.forEach(function (seg) {
+                    var parts = seg.split(/[~～>＞]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+                    var unit = '', dept = '';
+                    if (parts.length >= 2) {
+                        unit = parts[0]; dept = parts[1]; lastUnit = unit;
+                    } else if (parts.length === 1) {
+                        if (lastUnit) { unit = lastUnit; dept = parts[0]; }
+                        else { unit = ''; dept = parts[0]; }
+                    }
+                    if (!dept) return;
+                    var key = unit + '~' + dept;
+                    if (seen[key]) return;
+                    seen[key] = 1;
+                    out.push({ unit: unit, dept: dept, full: unit ? (unit + '~' + dept) : dept });
                 });
+                return out;
+            }
+            window.issueParseCheckDepts = issueParseCheckDepts;
+            function issueCheckDeptNames(raw) {
+                var out = [], seen = {};
+                issueParseCheckDepts(raw).forEach(function (p) {
+                    if (p.dept && !seen[p.dept]) { seen[p.dept] = 1; out.push(p.dept); }
+                });
+                return out;
+            }
+            function issueCheckDeptOptions() {
+                var seen = {}, out = [];
+                (dataCache || []).forEach(function (d) {
+                    issueCheckDeptNames(d && d.checkDept).forEach(function (n) {
+                        if (n && !seen[n]) { seen[n] = 1; out.push(n); }
+                    });
+                });
+                out.sort(function (a, b) { return a.localeCompare(b, 'zh'); });
+                return out;
+            }
+            function issueCheckDeptHasRow(row, dept) {
+                var want = String(dept || '').trim();
+                if (!want) return true;
+                if (!row) return false;
+                var names = issueCheckDeptNames(row.checkDept);
+                for (var i = 0; i < names.length; i++) { if (names[i] === want) return true; }
+                return false;
+            }
+            window.issueCheckDeptHasRow = issueCheckDeptHasRow;
+            function issueStatFilteredRows() {
+                var rows = dataCache;
+                if (issueStatRangeActive()) {
+                    rows = rows.filter(function(d) {
+                        var day = issueStatDayKey(d && d.datetime);
+                        if (!day) return false;
+                        if (_statRange.from && day < _statRange.from) return false;
+                        if (_statRange.to && day > _statRange.to) return false;
+                        return true;
+                    });
+                }
+                if (_statDept) {
+                    rows = rows.filter(function(d) { return issueCheckDeptHasRow(d, _statDept); });
+                }
+                return rows;
             }
             function issueStatQuickRange(key) {
                 var now = new Date(), y = now.getFullYear(), m = now.getMonth();
@@ -363,6 +424,8 @@
             }
             function issueStatRangeHtml() {
                 var bS = 'border:1px solid #e2e8f0;background:#f8fafc;color:#475569;border-radius:8px;padding:4px 10px;font-size:0.74rem;cursor:pointer';
+                var depts = issueCheckDeptOptions();
+                if (_statDept && depts.indexOf(_statDept) < 0) depts.push(_statDept);
                 return '<div id="issue-statRangeBar" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:10px 14px;margin-bottom:14px">'
                     + '<span style="font-weight:700;font-size:0.82rem;color:#1e293b">📅 时间段：</span>'
                     + '<input id="issue-statFrom" type="date" value="' + escapeHtml(_statRange.from || '') + '" onchange="issueStatRangeChange()" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.76rem;color:#334155">'
@@ -372,7 +435,12 @@
                     + '<button class="issue-range-btn" data-range="month" onclick="issueStatRangeQuick(\'month\')" style="' + bS + '">本月</button>'
                     + '<button class="issue-range-btn" data-range="year" onclick="issueStatRangeQuick(\'year\')" style="' + bS + '">本年</button>'
                     + '<button class="issue-range-btn" data-range="lastyear" onclick="issueStatRangeQuick(\'lastyear\')" style="' + bS + '">上一年</button>'
-                    + '<span style="font-size:0.72rem;color:#94a3b8">留空表示不限；筛选对下方所有统计与分组生效</span>'
+                    + '<span style="font-weight:700;font-size:0.82rem;color:#1e293b;margin-left:4px">🏷 检查部门：</span>'
+                    + '<select id="issue-statDept" onchange="issueStatDeptChange(this.value)" title="按检查部门（二级单位）筛选；一条记录含多个并列二级单位时，对每个二级单位各算一件" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.76rem;color:#334155;max-width:200px">'
+                    + '<option value="">全部检查部门</option>'
+                    + depts.map(function (d) { return '<option value="' + escapeHtml(d) + '"' + (d === _statDept ? ' selected' : '') + '>' + escapeHtml(d) + '</option>'; }).join('')
+                    + '</select>'
+                    + '<span style="font-size:0.72rem;color:#94a3b8">时间段留空表示不限；筛选对下方所有统计与分组生效</span>'
                     + '</div>';
             }
             window.issueStatRangeChange = function() {
@@ -385,6 +453,10 @@
             };
             window.issueStatRangeQuick = function(key) {
                 _statRange = issueStatQuickRange(key || 'all');
+                window.issueRenderStatsMain(_statDim);
+            };
+            window.issueStatDeptChange = function(v) {
+                _statDept = String(v || '').trim();
                 window.issueRenderStatsMain(_statDim);
             };
             function issueBreakdownChartHtml(title, entries, total) {
@@ -436,7 +508,7 @@
             //     上一年出现过的路径就是当时有效的组织名称，正好满足"以上一年为依据"。
             //   若上一年完全没有数据（首次使用），退化为"以本年为基线"并在界面明确标注。
             // ════════════════════════════════════════════════════════════════════════
-            var _covState = { unit: '', year: 0 };
+            var _covState = { unit: '', year: 0, dept: '' };
             // 【2026-12-02】覆盖情况里「检查条数」可点开看具体问题：渲染时把该机构的命中记录
             //   按「层级|单位|科室|班组」缓存，DOM 上只挂这个 key（机构名里可能带引号，
             //   直接拼进 onclick 会截断属性）。用 key 而非下标，是为了折叠屏 page-state
@@ -796,7 +868,7 @@
             // 建模型：一次遍历上一年（建骨架）+ 一次遍历所选年（累计实检）
             //   一条记录可能解析出**多个组**（逗号并列了多个车间），每组各自落到自己的车间下；
             //   单位条数/记录条数仍按记录去重计数，不随组数翻倍。
-            function issueCoverageModel(year, unitFilter) {
+            function issueCoverageModel(year, unitFilter, deptFilter) {
                 var baseYear = year - 1, units = {}, baseHit = 0, rows = 0, baseAny = false;
                 // 先学「车间 → 段」映射，补全只写了车间的行（否则同一车间会分裂成两个单位）
                 var dept2unit = issueBuildDept2Unit();
@@ -848,6 +920,9 @@
                 });
                 dataCache.forEach(function (d) {
                     if (issueRowYear(d) !== year) return;
+                    // 【2026-12-17】检查部门（二级单位）筛选：只统计所选二级单位参与检查的记录；
+                    //   一条记录的检查部门含多个并列二级单位时，对每个二级单位都算一条（各算一件）。
+                    if (deptFilter && !issueCheckDeptHasRow(d, deptFilter)) return;
                     var p = issueSplitOrg(d.unit);
                     var hit = false, seenUnits = {}, dt = String(d.datetime || '');
                     if (!p) {
@@ -1007,6 +1082,7 @@
                         + '</div>'
                         + '<div style="font-size:0.78rem;color:#1e293b;line-height:1.6;white-space:pre-wrap;word-break:break-word">' + escapeHtml(r.content || '（无问题描述）') + '</div>'
                         + (r.unit ? '<div style="font-size:0.68rem;color:#94a3b8;margin-top:6px;word-break:break-all">📍 ' + escapeHtml(r.unit) + '</div>' : '')
+                        + (r.checkDept ? '<div style="font-size:0.68rem;color:#94a3b8;margin-top:3px;word-break:break-all">🏷 检查部门：' + escapeHtml(r.checkDept) + '</div>' : '')
                         + '</div>';
                 });
                 html += '</div>';
@@ -1017,6 +1093,7 @@
             };
             window.issueCoverageSet = function (k, v) {
                 if (k === 'unit') _covState.unit = v || '';
+                else if (k === 'dept') _covState.dept = v || '';
                 else if (k === 'year') _covState.year = parseInt(v, 10) || 0;
                 if (window.issueRenderCoverage) window.issueRenderCoverage();
             };
@@ -1757,16 +1834,17 @@
                 if (!year) { alert('请先打开「🏢 覆盖情况」再导出'); return; }
                 if (!(await window.requireLib(LIB_XLSX_ISSUE, { feature: '覆盖情况导出' }))) return;
                 if (typeof XLSX === 'undefined') { alert('XLSX 库未加载，请检查网络连接后重试'); return; }
-                var m = issueCoverageModel(year, _covState.unit);
+                var m = issueCoverageModel(year, _covState.unit, _covState.dept);
                 if (!m.units.length) { alert('该年度暂无可导出的覆盖数据'); return; }
                 var T = m.totals, scope = _covState.unit || '全部单位';
+                var deptScope = _covState.dept || '全部检查部门';
                 var pct = issueCovPct;
                 var baseLabel = m.baseSource === 'import'
                     ? '导入机构清单（' + m.orgList.count + ' 条' + (m.orgList.at ? '，导入于 ' + m.orgList.at : '') + '）'
                     : (m.baseYear + ' 年度台账');
                 var aoa = [];
                 aoa.push(['覆盖情况统计（按一级单位）']);
-                aoa.push(['统计年度', year + ' 年度', '应覆盖清单基准', baseLabel, '单位范围', scope]);
+                aoa.push(['统计年度', year + ' 年度', '应覆盖清单基准', baseLabel, '单位范围', scope, '检查部门（二级）', deptScope]);
                 aoa.push(['单位覆盖', T.coveredUnits + ' / ' + T.expectUnits + ' 个', pct(T.coveredUnits, T.expectUnits) + '%']);
                 aoa.push(['科室 / 车间覆盖', T.coveredDepts + ' / ' + T.expectDepts + ' 个', pct(T.coveredDepts, T.expectDepts) + '%']);
                 aoa.push(['班组覆盖', T.coveredTeams + ' / ' + T.expectTeams + ' 个', pct(T.coveredTeams, T.expectTeams) + '%']);
@@ -1833,8 +1911,11 @@
                 var mAll = issueCoverageModel(year, '');
                 var unitList = mAll.units.map(function (U) { return U.name; }).sort(function (a, b) { return a.localeCompare(b, 'zh'); });
                 if (_covState.unit && unitList.indexOf(_covState.unit) < 0) _covState.unit = '';
+                // 检查部门下拉（按二级单位）：从全部检查信息的「检查部门」解析（逗号并列的二级单位各列一项）
+                var deptList = issueCheckDeptOptions();
+                if (_covState.dept && deptList.indexOf(_covState.dept) < 0) deptList.push(_covState.dept);
 
-                var m = _covState.unit ? issueCoverageModel(year, _covState.unit) : mAll;
+                var m = issueCoverageModel(year, _covState.unit, _covState.dept);
                 var T = m.totals;
 
                 var html = '<style>#issue-breakdownContent .issue-cov-n{color:#2563eb;font-weight:700;cursor:pointer;border-bottom:1px dashed #93c5fd;padding:0 1px;border-radius:2px}'
@@ -1847,6 +1928,10 @@
                     + '<option value="">全部单位</option>'
                     + unitList.map(function (u) { return '<option value="' + escapeHtml(u) + '"' + (u === _covState.unit ? ' selected' : '') + '>' + escapeHtml(u) + '</option>'; }).join('')
                     + '</select>'
+                    + '<select onchange="issueCoverageSet(\'dept\',this.value)" title="按检查部门（二级单位）筛选；一条记录含多个并列二级单位时，对每个二级单位各算一件" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem;color:#334155">'
+                    + '<option value="">全部检查部门</option>'
+                    + deptList.map(function (d) { return '<option value="' + escapeHtml(d) + '"' + (d === _covState.dept ? ' selected' : '') + '>' + escapeHtml(d) + '</option>'; }).join('')
+                    + '</select>'
                     + '<select onchange="issueCoverageSet(\'year\',this.value)" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:0.78rem;color:#334155">'
                     + yearList.map(function (y) { return '<option value="' + y + '"' + (y === year ? ' selected' : '') + '>' + y + ' 年度</option>'; }).join('')
                     + '</select>'
@@ -1856,7 +1941,8 @@
                     + '<span style="font-size:0.72rem;color:#64748b">统计周期 ' + year + '-01-01 ~ ' + year + '-12-31；'
                     + (m.baseSource === 'import'
                         ? '应覆盖清单：已导入机构（' + m.orgList.count + ' 条）'
-                        : '机构名称以 ' + baseYear + ' 年台账为依据') + '</span>'
+                        : '机构名称以 ' + baseYear + ' 年台账为依据')
+                    + (_covState.dept ? '；检查部门：' + escapeHtml(_covState.dept) : '') + '</span>'
                     + '</div>';
                 html += '<div style="font-size:0.7rem;color:#94a3b8;margin-bottom:10px;line-height:1.6">'
                     + (m.baseSource === 'import'
@@ -1934,6 +2020,7 @@
                     + '一条记录同时检查多个班组时（如「洛门钢轨修理工区,武山维修工区」），该记录会<strong>分别计入各自班组</strong>，各记 1 条；'
                     + '车间 / 单位的「共 N 条」按记录去重计数，不随并列班组数翻倍。'
                     + '二级机构按名称归类（含"车间"→车间，含"科"或"中心/室/部"→科室），仅影响归类展示，不影响覆盖计算。'
+                    + (_covState.dept ? '已按检查部门（二级单位）「' + escapeHtml(_covState.dept) + '」筛选：仅统计检查部门含该二级单位的记录（逗号并列的二级单位各算一件）。' : '')
                     + '<span style="color:#2563eb">蓝色检查条数可点击，查看该机构本年度的具体问题清单。</span></div>';
                 html += '</div>';
                 container.innerHTML = html;
@@ -2198,6 +2285,7 @@
                 if (searchFields.indexOf('content') !== -1) parts.push(item.content || '');
                 if (searchFields.indexOf('regulation') !== -1) parts.push(item.regulation || '');
                 if (searchFields.indexOf('unit') !== -1) parts.push(item.unit || '');
+                if (searchFields.indexOf('checkDept') !== -1) parts.push(item.checkDept || '');
                 return parts.join(' ').toLowerCase().indexOf(kwl) !== -1;
             }
 
@@ -2249,7 +2337,8 @@
                             { name: 'category', weight: 0.2 },
                             { name: 'content', weight: 0.3 },
                             { name: 'regulation', weight: 0.1 },
-                            { name: 'unit', weight: 0.1 }
+                            { name: 'unit', weight: 0.1 },
+                            { name: 'checkDept', weight: 0.1 }
                         ],
                         threshold: 0.35,           // 低阈值=更宽松的模糊匹配（适合中文）
                         includeScore: true,
@@ -2412,6 +2501,7 @@
                             // 离线降级路径的字段集必须与 Fuse keys / issueItemContainsKeyword 一致，
                             // 否则按单位检索（如「兰州电务段」）会出现联网有结果、断网无结果。
                             if (searchFields.includes('unit')) text += (item.unit || '') + ' ';
+                            if (searchFields.includes('checkDept')) text += (item.checkDept || '') + ' ';
                             text = text.toLowerCase();
 
                             let match = 0;
@@ -2537,7 +2627,7 @@
                 const fuzzyBadge = (_exactN < (item.matchCount || 0))
                     ? ' <span style="background:#f59e0b;color:#fff;border-radius:6px;padding:1px 6px;font-size:0.7rem;font-weight:600;margin-left:4px;" title="部分关键词为模糊匹配（近义/近似字符），非字面精确命中">模糊匹配</span>'
                     : '';
-                return '<div class="result-card ' + levelClass + '" data-raw-content="' + encodeURIComponent(item.content||'') + '" data-raw-regulation="' + encodeURIComponent(item.regulation||'') + '"><div class="match-badge">' + item.matchCount + '/' + item.totalKw + ' 匹配 ' + item.matchRate + '%' + fuzzyBadge + '</div><div class="result-header"><span class="tag tag-xingzhi ' + xingzhiClass + '">' + escapeHtml(xingzhi) + '</span><span class="tag tag-category">' + escapeHtml(item.category || '待分类') + '</span><span class="tag tag-time">📅 ' + escapeHtml(item.datetime || '无日期') + '</span>' + (item.unit ? '<span class="tag tag-unit">🏢 ' + escapeHtml(String(item.unit)) + '</span>' : '') + '</div><div class="result-content"><div class="result-content-header"><button class="btn-copy" onclick="issueCopyContent(this)">📋 复制</button><button class="btn-copy" onclick="addIssueToDiaryFromCard(this)" style="background:#3b82f6;margin-left:6px;">📝 记入日志</button><span style="margin-left:auto;display:flex;gap:4px;"><button class="btn-copy ' + (fb === 'good' ? 'fb-good' : '') + '" title="相关/准确" onclick="issueMarkRelevance(this,\'good\')">👍</button><button class="btn-copy ' + (fb === 'bad' ? 'fb-bad' : '') + '" title="不相关/不准" onclick="issueMarkRelevance(this,\'bad\')">👎</button></span></div><div class="result-text" ' + (isLong ? 'style="max-height:4.8em;overflow:hidden;"' : '') + ' data-content="' + encodeURIComponent(content) + '">' + content + '</div>' + (isLong ? '<button class="btn-link" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:0.8rem;padding:4px 0;" onclick="issueToggleExpand(this)">展开全文 ▼</button>' : '') + regulationHtml + '</div></div>';
+                return '<div class="result-card ' + levelClass + '" data-raw-content="' + encodeURIComponent(item.content||'') + '" data-raw-regulation="' + encodeURIComponent(item.regulation||'') + '"><div class="match-badge">' + item.matchCount + '/' + item.totalKw + ' 匹配 ' + item.matchRate + '%' + fuzzyBadge + '</div><div class="result-header"><span class="tag tag-xingzhi ' + xingzhiClass + '">' + escapeHtml(xingzhi) + '</span><span class="tag tag-category">' + escapeHtml(item.category || '待分类') + '</span><span class="tag tag-time">📅 ' + escapeHtml(item.datetime || '无日期') + '</span>' + (item.unit ? '<span class="tag tag-unit">🏢 ' + escapeHtml(String(item.unit)) + '</span>' : '') + (item.checkDept ? '<span class="tag tag-checkdept" title="检查部门（一级~二级；逗号前后为并列二级单位）">🏷 检查部门：' + escapeHtml(String(item.checkDept)) + '</span>' : '') + '</div><div class="result-content"><div class="result-content-header"><button class="btn-copy" onclick="issueCopyContent(this)">📋 复制</button><button class="btn-copy" onclick="addIssueToDiaryFromCard(this)" style="background:#3b82f6;margin-left:6px;">📝 记入日志</button><span style="margin-left:auto;display:flex;gap:4px;"><button class="btn-copy ' + (fb === 'good' ? 'fb-good' : '') + '" title="相关/准确" onclick="issueMarkRelevance(this,\'good\')">👍</button><button class="btn-copy ' + (fb === 'bad' ? 'fb-bad' : '') + '" title="不相关/不准" onclick="issueMarkRelevance(this,\'bad\')">👎</button></span></div><div class="result-text" ' + (isLong ? 'style="max-height:4.8em;overflow:hidden;"' : '') + ' data-content="' + encodeURIComponent(content) + '">' + content + '</div>' + (isLong ? '<button class="btn-link" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:0.8rem;padding:4px 0;" onclick="issueToggleExpand(this)">展开全文 ▼</button>' : '') + regulationHtml + '</div></div>';
             }
 
             window.issueCopyContent = function(btn) {
@@ -2613,7 +2703,8 @@
                             category: item.category || item['类别'] || item['专业'] || item['项目'] || '待分类',
                             content: item.content || item['问题描述'] || item['问题'] || item['描述'] || '',
                             regulation: item.regulation || item['规章依据'] || item['违反规章'] || item['法规依据'] || item['条款'] || '',
-                            unit: item.unit || item['单位'] || item['责任单位'] || item.danwei || item['部门'] || item.department || ''
+                            unit: item.unit || item['单位'] || item['责任单位'] || item.danwei || item['部门'] || item.department || '',
+                            checkDept: item.checkDept || item['检查部门'] || item['检查单位'] || item.check_dept || item.checkDepartment || ''
                         };
                         // 如果 regulation 为空，尝试从 content 中提取完整引用句子
                         if (!norm.regulation && norm.content) {
@@ -2699,14 +2790,18 @@
                     const firstSheet = workbook.Sheets[workbook.SheetNames[0]], jsonData = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
                     if (jsonData.length < 2) throw new Error('Excel文件数据不足');
                     const headers = jsonData[0].map(h => String(h).trim());
-                    const findCol = (names) => { for (let i = 0; i < headers.length; i++) { const header = headers[i].toLowerCase().replace(/\s/g, ''); for (let name of names) { if (header === name.toLowerCase() || header.includes(name.toLowerCase())) return i; } } return -1; };
+                    const findCol = (names, skipIdx) => { for (let i = 0; i < headers.length; i++) { if (skipIdx && skipIdx.indexOf(i) >= 0) continue; const header = headers[i].toLowerCase().replace(/\s/g, ''); for (let name of names) { if (header === name.toLowerCase() || header.includes(name.toLowerCase())) return i; } } return -1; };
+                    // 【2026-12-17】新增「检查部门」列：与责任部门（单位）同格式，`一级~二级`、逗号并列二级单位；
+                    //   先识别检查部门，再让单位列跳过该列（否则表头「检查部门」会被单位列的「部门」别名误认）。
+                    const checkDeptCol = findCol(['检查部门', '检查单位', 'checkdept', 'checkdepartment']);
                     const cols = {
                         xingzhi: findCol(['性质', '问题库性质', '等级', '级别', 'level']),
                         datetime: findCol(['时间', '日期', 'datetime', 'date']),
                         category: findCol(['类别', '专业', 'category', '项目']),
                         content: findCol(['问题描述', '内容', '描述', 'content', '问题']),
                         regulation: findCol(['规章依据', '违反规章', '法规依据', '条款', 'regulation']),
-                        unit: findCol(['单位', '责任单位', '单位名称', 'unit', '部门', 'department'])
+                        unit: findCol(['单位', '责任单位', '单位名称', 'unit', '部门', 'department'], checkDeptCol >= 0 ? [checkDeptCol] : []),
+                        checkDept: checkDeptCol
                     };
                     if (cols.content === -1) throw new Error('未找到"内容"列');
                     const newData = []; let skipCount = 0;
@@ -2727,7 +2822,8 @@
                             category: cols.category !== -1 ? String(row[cols.category] || '待分类').trim() : '待分类',
                             content: content,
                             regulation: regulation,
-                            unit: cols.unit !== -1 ? String(row[cols.unit] || '').trim() : ''
+                            unit: cols.unit !== -1 ? String(row[cols.unit] || '').trim() : '',
+                            checkDept: cols.checkDept !== -1 ? String(row[cols.checkDept] || '').trim() : ''
                         });
                     }
                     // 【2026-09-21 真数据实测】解析中间产物要在写库前主动释放：

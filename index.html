@@ -85,7 +85,7 @@
            content="default-src 'self';
                    script-src 'self' https://cdnstatic.tencentcs.com 'unsafe-inline' 'unsafe-eval';
                    style-src 'self' 'unsafe-inline';
-                   connect-src 'self' https://api.deepseek.com https://api.open-meteo.com https://geocoding-api.open-meteo.com https://open.bigmodel.cn https://dashscope.aliyuncs.com https://api.github.com;
+                   connect-src 'self' http://ai.lanzh.cr https://ai.lanzh.cr https://api.deepseek.com https://api.open-meteo.com https://geocoding-api.open-meteo.com https://open.bigmodel.cn https://dashscope.aliyuncs.com https://api.github.com;
                    img-src 'self' blob: data: https:;
                    media-src 'self' blob: data: https:;
                    frame-src https:;
@@ -2170,7 +2170,7 @@
                     <section class="st-sec" data-sec="about">
                         <div class="st-group-title">版本</div>
                         <button id="check-update-btn" onclick="checkForUpdate()" class="st-btn">
-                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.94</span></span>
+                            <span id="check-update-label"><span id="check-update-title" style="font-weight:600;">🔄 检查更新</span> <span class="st-row-sub" id="setting-current-version">v4.95</span></span>
                             <span id="check-update-arrow" class="st-btn-arrow">点击检查 →</span>
                         </button>
                         <div id="update-status" class="st-hint"></div>
@@ -2197,7 +2197,7 @@
                 <img src="icons/icon-192.png" alt="" width="36" height="36" style="flex-shrink:0;display:block;border-radius:9px;">
                 <div style="flex:1;min-width:0;">
                     <div style="font-weight:700;font-size:1.02rem;color:var(--primary);letter-spacing:.4px;">安监智能辅助系统</div>
-                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.94</span></div>
+                    <div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;">版本 <span id="about-app-version">v4.95</span></div>
                 </div>
                 <button onclick="var p=document.getElementById('about-panel');p.style.display='none';" class="btn-close" style="font-size:1.4rem;">✕</button>
             </div>
@@ -2278,18 +2278,19 @@
             <div style="margin-bottom:12px;">
                 <div style="font-weight:600;font-size:0.85rem;color:var(--primary);margin-bottom:6px;display:flex;align-items:center;gap:6px;">
                     <span>🆕</span>
-                    <span>v4.94 近期更新</span>
+                    <span>v4.95 近期更新</span>
                 </div>
                 <div style="display:flex;flex-direction:column;gap:6px;font-size:0.78rem;text-align:left;color:var(--text-secondary);line-height:1.7;">
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🔍</span><span><b>检查信息新增「检查部门」检索维度</b>：由六维检索升级为七维，可按检查部门（一级 / 二级）检索与筛选记录。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🏢</span><span><b>检查部门按一级~二级口径解析</b>：逗号并列多个二级单位均可命中，与责任部门（unit）分法一致；一条记录同时归属多个二级单位时，按任一二级筛选都能查到。</span></div>
-                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">📊</span><span><b>数据统计分析、覆盖统计与月度风险覆盖同步支持按检查部门筛选</b>，匹配结果按部门缓存提速。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🚄</span><span><b>支持铁路内部大模型</b>：API 配置里新增「一键填入铁路内部大模型」，自动填好 `http://ai.lanzh.cr/v1/chat/completions` 与 `DeepSeekV4-Flash-Int8`；API Key 只保存在本机浏览器，不写进程序。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🔓</span><span><b>放行内网模型接口</b>：CSP 与离线门禁已加入 `ai.lanzh.cr`，切换后智能对话 / 智能体 / 智能对规 / 智能写作 / 风险研判统一使用该模型。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">🏷</span><span><b>检查部门筛选随本版提供</b>：检查信息新增「检查部门」列（一级~二级，逗号并列二级单位各算一件），三个统计视图均可以按二级单位筛选。</span></div>
+                    <div style="display:flex;align-items:flex-start;gap:6px;"><span style="flex-shrink:0;width:1.2em;">⚠️</span><span><b>内网接口使用提醒</b>：请在内网 HTTP 环境下打开本系统使用；从 HTTPS 站点访问 HTTP 模型接口会被浏览器的混合内容策略拦截，跨域还需网关放行 CORS。</span></div>
                 </div>
             </div>
 
             <!-- 归档指针：原文案完整保留（含"如需查阅请联系开发者"），只压成一行细字，
                  不再做成灰底卡片，避免和上面的分组线重复。 -->
-            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.93 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
+            <div style="font-size:0.73rem;color:#94a3b8;margin:0 0 12px;line-height:1.7;">📦 更早版本（v4.94 及以前）的更新记录已归档，如需查阅请联系开发者。</div>
 
             <!-- 底部信息 -->
             <div style="padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:0.72rem;color:#9ca3af;">
@@ -2361,6 +2362,7 @@
                     <option value="deepseek-v4-pro">DeepSeek V4 Pro（纯文本·复杂推理/Agent）</option>
                     <option value="deepseek-v4-flash">deepseek-v4-flash（旧名·已路由至 V4.1 Flash）</option>
                     <option value="deepseek-v4-flash-vision-exp">deepseek-v4-flash-vision-exp（旧名·已路由至 V4.1 Flash）</option>
+                    <option value="DeepSeekV4-Flash-Int8">铁路内部大模型（DeepSeekV4-Flash-Int8）</option>
                 </datalist>
             </div>
             <div class="modal-footer" style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;flex-wrap:wrap;flex-shrink:0;">

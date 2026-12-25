@@ -1166,6 +1166,7 @@
                 html += '<datalist id="api-model-list">'
                     + '<option value="deepseek-flash">DeepSeek V4.1 Flash（原生多模态 · 可看图）</option>'
                     + '<option value="deepseek-v4-pro">DeepSeek V4 Pro（纯文本 · 深度推理）</option>'
+                    + '<option value="DeepSeekV4-Flash-Int8">铁路内部大模型（ai.lanzh.cr）</option>'
                     + '</datalist>';
                 html += '<div><label style="font-weight:600;display:block;margin-bottom:4px;">API Key</label><input id="ds-pe-key" type="password" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;font-size:0.88rem;" placeholder="sk-..."></div>';
                 // 联网搜索（Web Search）开关：默认走本地工具通道（web_search / web_fetch，**返回明文网址**，可与本地工具同用）；
@@ -1198,6 +1199,8 @@
                 // 【多模态模型快捷预设】一键填好名称/URL/模型名，免手敲
                 // V4.1 Flash 已原生支持多模态（图文通用），不再需要单独的「视觉模型」配置
                 html += '<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;"><button type="button" class="ds-vision-btn" onclick="dsFillVisionModel()" style="padding:5px 10px;border:1px solid #c7d2fe;background:#eef2ff;color:#4338ca;border-radius:8px;font-size:0.78rem;cursor:pointer;">📷 一键填入 DeepSeek V4.1 Flash</button><span style="font-size:0.72rem;color:#94a3b8;align-self:center;">deepseek-flash · 原生多模态（可看图）；另有纯文本档 deepseek-v4-pro 可手填</span></div>';
+                // 【2026-12-20】铁路内部大模型快捷预设：只填接口与模型名，API Key 仍由用户本人粘贴（不写进代码/仓库）
+                html += '<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;"><button type="button" class="ds-railway-btn" onclick="dsFillRailwayModel()" style="padding:5px 10px;border:1px solid #a7f3d0;background:#ecfdf5;color:#047857;border-radius:8px;font-size:0.78rem;cursor:pointer;">🚄 一键填入铁路内部大模型</button><span style="font-size:0.72rem;color:#94a3b8;align-self:center;">ai.lanzh.cr · DeepSeekV4-Flash-Int8 · API Key 需自行粘贴</span></div>';
                 html += '</div>';
                 html += '<div style="display:flex;gap:8px;margin-top:10px;justify-content:flex-end;"><button class="ds-cancel-btn" onclick="dsCancelEditProvider()" style="padding:6px 14px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#475569;font-size:0.82rem;cursor:pointer;">取消</button><button onclick="dsSaveProviderFromForm()" class="btn-primary-sm">保存模型</button></div>';
                 html += '</div>';
@@ -1226,6 +1229,17 @@
                 if (document.getElementById('ds-pe-url')) document.getElementById('ds-pe-url').value = 'https://api.deepseek.com/chat/completions';
                 if (document.getElementById('ds-pe-model')) document.getElementById('ds-pe-model').value = 'deepseek-flash';
                 if (document.getElementById('ds-provider-edit-title')) document.getElementById('ds-provider-edit-title').textContent = '新增多模态模型';
+                f.dataset.pid = '';
+            };
+            window.dsFillRailwayModel = function() {
+                var f = document.getElementById('ds-provider-edit');
+                if (!f) return;
+                f.style.display = 'block';
+                if (document.getElementById('ds-pe-name')) document.getElementById('ds-pe-name').value = '铁路内部大模型';
+                if (document.getElementById('ds-pe-url')) document.getElementById('ds-pe-url').value = 'http://ai.lanzh.cr/v1/chat/completions';
+                if (document.getElementById('ds-pe-model')) document.getElementById('ds-pe-model').value = 'DeepSeekV4-Flash-Int8';
+                if (document.getElementById('ds-pe-key')) document.getElementById('ds-pe-key').value = '';
+                if (document.getElementById('ds-provider-edit-title')) document.getElementById('ds-provider-edit-title').textContent = '新增铁路内部大模型';
                 f.dataset.pid = '';
             };
             function dsEditProvider(id) {

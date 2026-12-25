@@ -602,9 +602,8 @@ window.onclick = function(e) {
         //   现在改为：
         //     · 有注册  → getRegistration() 直接复用，**不发任何请求**（导航仍由 SW 拦截，走本机缓存）；
         //     · 无注册  → 首次安装，必须 register() 一次（这一次要联网，属首次安装成本）。
-        //   【2026-10-24】版本来源两处：启动 30s 自动检查（silentCheckUpdate → prefetchNewVersion）
-        //   与「设置 → 检查更新」（checkForUpdate）。两者判定有新版本后都会 reg.update()，
-        //   由新 SW 的 install 阶段把这一版资源先缓存到本机（先缓存、后更新）。
+        //   【2026-12-25】版本来源仅剩「设置 → 检查更新」（checkForUpdate）这一处手动入口；
+        //   判定有新版本后由 prefetchNewVersion() 拉新 SW 并预缓存到本机。
         //   保留 updateViaCache:'none'：只作用于**注册/更新检查那一刻**，保证更新不会拿到旧 sw.js。
         _regPromise = (!_swSkipForFile && navigator.serviceWorker && navigator.serviceWorker.getRegistration)
             ? navigator.serviceWorker.getRegistration().then(function (existing) {
@@ -827,9 +826,8 @@ window.onclick = function(e) {
         try { setTimeout(function () { _swClaimRescue(reg); }, 900); } catch (e) {}
 
         // 【v3.38】离线优先：**打开时**不调用 reg.update()，页面本身完全由 SW 缓存提供、零联网。
-        // 【2026-10-24 用户口径】启动满 30s 才做一次版本检查（见 DOMContentLoaded 里的 30s 定时器）；
-        //   判出新版本后由 prefetchNewVersion() 在后台把新版资源缓存到本机（等待期间页面仍是旧版、照常使用），
-        //   用户点「立即更新」时从本机缓存切换 ⇒ 秒开。所以这里依然不写任何"打开即更新"的逻辑。
+        // 【2026-12-25 用户要求】已关闭启动自动检查（不再有 30s 定时器与 online 补查），
+        //   只有用户手动点「设置 → 检查更新」才检查版本并推送更新。所以这里同样不写任何"打开即更新"的逻辑。
 
         // 检测新版本：仅手动检查时才提示，避免打开即打扰
         reg.addEventListener('updatefound', function() {
@@ -2032,7 +2030,7 @@ window._updateModelList = function() {
 console.log('%c安监智能辅助系统 · app.js 已加载', 'color:#1a365d;font-weight:bold;');
 
 // ==================== 版本管理 ====================
-const APP_VERSION = 'v4.94'; // 单一版本源：设置面板与关于面板的版本号均在 DOMContentLoaded 时从此注入；发版时只需改此处 + 同步 version.json
+const APP_VERSION = 'v4.95'; // 单一版本源：设置面板与关于面板的版本号均在 DOMContentLoaded 时从此注入；发版时只需改此处 + 同步 version.json
 // ⚠️【2026-12-06 用户实测踩坑·第二次】v4.90 发版时只改了 version.json / sw.js，漏了这里：
 //   关于系统与设置仍显示 v4.89，且 performUpdateCheck 的 verIsNew = compareVersions(远端 v4.90, 本地 v4.89) > 0
 //   恒为 true ⇒ **每次打开都提示「发现新版本」**，点更新也消不掉（SW 更新后本地版本号仍是 v4.89）。
@@ -2105,22 +2103,10 @@ document.addEventListener('DOMContentLoaded', function() {
     if (window._restorePageState) {
         try { window._restorePageState(); } catch (e) { console.warn('[page-state] 恢复失败', e); }
     }
-    // 【2026-10-24 用户口径·启动 30 秒就检查，发现新版先缓存到本机】
-    //   用户原话："系统启动 30 秒检查更新改为 30 秒就检查更新，如果有新版本就开始缓存本地，
-    //             当点击更新时就从本地缓存更新，这样就加载快点。"
-    //   ⇒ ① 启动后 **30 秒真查一次**（force=true，不再被上一次的 10 分钟节流挡掉）；
-    //      ② 判出新版本后**立刻在后台把新版本整套资源缓存到本机**（见 prefetchNewVersion）；
-    //      ③ 用户点「立即更新」时只做缓存切换 + 刷新，不再等整包下载。
-    //   刷新/折叠/切 Tab 仍完全走本机缓存，不在这条路径上（见 offline-boot-audit ①③④）。
-    if (navigator.onLine !== false) {
-        setTimeout(function () {
-            if (navigator.onLine !== false && typeof silentCheckUpdate === 'function') silentCheckUpdate(true);
-        }, 30000);
-    }
-    // 网络恢复后补查一次（离线打开时不可能发现新版本）；这次仍走 10 分钟节流，避免频繁联网。
-    window.addEventListener('online', function () {
-        try { if (typeof silentCheckUpdate === 'function') silentCheckUpdate(false); } catch (e) {}
-    });
+    // 【2026-12-25 用户要求】关闭自动检查更新：
+    //   系统打开后不再定时检查版本，网络恢复时也不再自动补查；
+    //   只有用户手动点击「设置 → 检查更新」时才检查并推送/应用更新（见 checkForUpdate）。
+    //   上方 _has_update 红点恢复仅展示上次手动检查的本地结果，不发起任何网络请求。
 });
 
 // 手动检查（点击设置中的检查更新按钮触发）
@@ -2152,28 +2138,10 @@ async function checkForUpdate() {
         : performUpdateCheck(UPDATE_CHECK_URL, true));
 }
 
-// 静默检查（启动 30s 后 + 网络恢复时各一次）
-//   【2026-10-24 口径】启动那次（force=true）**一定真查**，判出新版本后就后台缓存到本机
-//     （performUpdateCheck 的 isNew 分支会调 prefetchNewVersion，见该函数注释）。
-//     网络恢复补查（force=false）仍走 10 分钟节流，避免弱网下反复请求。
-//   走 OfflineGate 的 update 意图放行（不包这一层会被离线门禁拦下，自动检查等于失效）。
-async function silentCheckUpdate(force) {
-    // file:// 打开时浏览器禁止 fetch（CORS），必然失败；直接跳过，避免控制台刷红。
-    if (typeof location !== 'undefined' && location.protocol === 'file:') return;
-    const lastCheck = localStorage.getItem('_last_version_check');
-    if (!force && lastCheck && (Date.now() - parseInt(lastCheck)) < 600000) return;
-    try {
-        if (window.OfflineGate) {
-            await window.OfflineGate.run('update', function () { return performUpdateCheck(UPDATE_CHECK_URL, false); });
-        } else {
-            await performUpdateCheck(UPDATE_CHECK_URL, false);
-        }
-    } catch (e) {
-        console.info('[update] 自动检查更新未完成（离线或接口不可达）：' + ((e && e.message) || e));
-    } finally {
-        // 无论成功失败都记时间戳：失败时也节流，避免弱网下反复重试拖慢启动
-        try { localStorage.setItem('_last_version_check', Date.now()); } catch (e) {}
-    }
+// 【2026-12-25 用户要求】自动检查更新已关闭（启动 / 网络恢复均不再调用）。
+// 保留空实现以兼容旧调用点，确保不会发起任何版本检查或下载请求。
+async function silentCheckUpdate() {
+    return;
 }
 
 // 页面顶部更新提示条：发现新版本时弹出小窗，点击即应用更新。

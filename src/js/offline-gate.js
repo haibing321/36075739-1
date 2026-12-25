@@ -19,7 +19,7 @@
     var INTENT = null;                      // 当前放行的意图：null | 'update' | 'clear'
     var stats = { blocked: 0, allowed: 0, local: 0, lastBlocked: '', lastAllowed: '', byIntent: { update: 0, clear: 0, ai: 0 } };
 
-    var AI_HOSTS = /^https?:\/\/(ai\.lanzh\.cr|api\.deepseek\.com|dashscope\.aliyuncs\.com|open\.bigmodel\.cn|api\.moonshot\.cn|api\.baichuan-ai\.com|api\.stepfun\.com|api\.open-meteo\.com|geocoding-api\.open-meteo\.com)(\/|$)/i;
+    var AI_HOSTS = /^https?:\/\/(api\.deepseek\.com|dashscope\.aliyuncs\.com|open\.bigmodel\.cn|api\.moonshot\.cn|api\.baichuan-ai\.com|api\.stepfun\.com|api\.open-meteo\.com|geocoding-api\.open-meteo\.com)(\/|$)/i;
     var UPDATE_HOSTS = /^https?:\/\/(github\.com|api\.github\.com|objects\.githubusercontent\.com|raw\.githubusercontent\.com|codeload\.github\.com|haibing321\.github\.io)(\/|$)/i;
 
     function isSameOrigin(u) {
